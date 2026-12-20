@@ -9870,7 +9870,8 @@ const App = {
 
     // ===== Location section — tự lấy GPS, user có thể sửa/bỏ trước khi save =====
     // Reuse state.editingTx làm scratch object cho location picker (giống tx form)
-    this.state.editingTx = { type: fav.type, location: null };
+    const favScratch = { type: fav.type, location: null, _favScratch: true };
+    this.state.editingTx = favScratch;
     const favLocSection = document.getElementById('favLocationSection');
     const showLoc = window.QLT_Geo && QLT_Geo.isEnabled() && fav.type !== 'transfer';
     if (favLocSection) favLocSection.style.display = showLoc ? 'block' : 'none';
@@ -9903,17 +9904,21 @@ const App = {
       updateFavLocUI();
 
       // Auto-capture GPS — gọi sau khi modal hiển thị
+      // Chỉ ghi vào ĐÚNG object tạm của hộp yêu thích này — nếu người dùng đã đóng hộp
+      // và mở form GD khác, GPS trả về muộn không được ghi nhầm vào GD đang nhập.
+      const stillHere = () => this.state.editingTx === favScratch;
       QLT_Geo.getCurrentPosition().then(async (pos) => {
-        if (!this.state.editingTx) return; // user đã đóng modal
-        this.state.editingTx.location = { lat: pos.lat, lng: pos.lng, accuracy: pos.accuracy };
+        if (!stillHere()) return; // user đã đóng modal / mở form khác
+        favScratch.location = { lat: pos.lat, lng: pos.lng, accuracy: pos.accuracy };
         updateFavLocUI();
         const geo = await QLT_Geo.reverseGeocode(pos.lat, pos.lng);
-        if (geo && this.state.editingTx?.location) {
-          this.state.editingTx.location.address = geo.address;
-          this.state.editingTx.location.fullAddress = geo.full;
+        if (geo && stillHere() && favScratch.location) {
+          favScratch.location.address = geo.address;
+          favScratch.location.fullAddress = geo.full;
           updateFavLocUI();
         }
       }).catch((e) => {
+        if (!stillHere()) return;
         const icon = document.getElementById('favLocIcon');
         const text = document.getElementById('favLocText');
         if (icon) icon.textContent = '⚠️';
@@ -11155,9 +11160,11 @@ const App = {
       QLT_UI.toast('Đã huỷ tải bản cập nhật', { type: 'info' });
     };
 
+    // Khai báo ngoài try để nhánh lỗi cũng gỡ được listener (trước đây tải lỗi thì listener
+    // còn treo, lần thử lại sau gắn thêm listener cập nhật cả overlay cũ đã xoá)
+    let progressHandle;
     try {
       // Listen progress events từ Filesystem plugin
-      let progressHandle;
       try {
         progressHandle = await FS.addListener('progress', (ev) => {
           const total = ev.contentLength || sizeBytes || 0;
@@ -11210,6 +11217,7 @@ const App = {
       if (onComplete) onComplete({ ok: true });
     } catch (e) {
       console.error('[Update] Download/install fail:', e);
+      try { if (progressHandle?.remove) progressHandle.remove(); } catch (_) {}
       overlay.remove();
       QLT_UI.alert(
         `Lỗi cập nhật: ${e.message || 'không rõ'}.\n\nThử lại bằng cách tải thủ công?`,
@@ -13127,15 +13135,17 @@ const App = {
 
     // Auto-capture cho tx MỚI (không edit)
     if (isNew && !this.state.editingTx.location) {
+      // Giữ đúng GD lúc bắt đầu lấy GPS — đóng form rồi mở GD khác thì không ghi nhầm
+      const target = this.state.editingTx;
       QLT_Geo.getCurrentPosition().then(async (pos) => {
-        if (!this.state.editingTx) return;  // user đã đóng modal
-        this.state.editingTx.location = { lat: pos.lat, lng: pos.lng, accuracy: pos.accuracy };
+        if (this.state.editingTx !== target || target.location) return;  // đã đóng / đổi GD / đã chọn tay
+        target.location = { lat: pos.lat, lng: pos.lng, accuracy: pos.accuracy };
         updateUI();
         // Reverse geocode
         const geo = await QLT_Geo.reverseGeocode(pos.lat, pos.lng);
-        if (geo && this.state.editingTx?.location) {
-          this.state.editingTx.location.address = geo.address;
-          this.state.editingTx.location.fullAddress = geo.full;
+        if (geo && this.state.editingTx === target && target.location) {
+          target.location.address = geo.address;
+          target.location.fullAddress = geo.full;
           updateUI();
         }
       }).catch((e) => {
@@ -14954,7 +14964,12 @@ const App = {
 
       // Multi-receipt: parse từng ảnh, gộp kết quả. Single-receipt: flow cũ.
       if (urls.length > 1) {
-        return await this._scanMultiReceipts(urls, aiAvailable, status);
+        try {
+          return await this._scanMultiReceipts(urls, aiAvailable, status);
+        } finally {
+          // Tự ẩn dòng trạng thái như luồng 1 hoá đơn (trước đây hiện mãi trên form)
+          setTimeout(() => { status.style.display = 'none'; status.style.color = ''; }, 4000);
+        }
       }
       const imageDataUrl = urls[0];
 
