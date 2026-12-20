@@ -2843,7 +2843,7 @@ const App = {
     for (const b of (this.state.budgets || [])) {
       if (!b.amount || b.amount <= 0) continue;
       const spent = (this.state.transactions || [])
-        .filter(t => t.type === 'expense' && t.date.startsWith(ym) && t.categoryId === b.categoryId)
+        .filter(t => t.type === 'expense' && !t._adjustment && t.date.startsWith(ym) && t.categoryId === b.categoryId)
         .reduce((s, t) => s + t.amount, 0);
       if (spent / b.amount >= 0.8) budBadge++;
     }
@@ -4053,7 +4053,7 @@ const App = {
           ${svgIcon(cat.icon || 'other')}
         </div>
         <div class="tx-info">
-          <div class="tx-cat">${this.escapeHtml(cat.name || 'Không rõ')} ${photoBadge}${tagsHtml}</div>
+          <div class="tx-cat">${this.escapeHtml(cat.name || 'Không rõ')} ${photoBadge}${tagsHtml}${t._adjustment ? ' <span title="Không tính vào thu chi" style="font-size:10px;font-weight:600;color:var(--text3);border:1px solid var(--border);border-radius:6px;padding:0 4px;vertical-align:middle">không tính thu chi</span>' : ''}</div>
           <div class="tx-meta">${this.formatDateTime(t)} · ${this.escapeHtml(acc.name || '')} ${t.note ? '· ' + this.escapeHtml(t.note) : ''}${locHtml}</div>
         </div>
         <div class="tx-amount ${colorClass}">${sign}${fmt(t.amount)}</div>
@@ -4606,7 +4606,8 @@ const App = {
 
     // Tổng theo từng ngày
     const dayMap = {}; // 'YYYY-MM-DD' → { exp, inc }
-    const txInMonth = this.state.transactions.filter(t => t.date.startsWith(ym));
+    // Bỏ GD "điều chỉnh số dư" / số dư ban đầu — không phải thu chi thật
+    const txInMonth = this.state.transactions.filter(t => t.date && t.date.startsWith(ym) && !t._adjustment);
     for (const t of txInMonth) {
       if (!dayMap[t.date]) dayMap[t.date] = { exp: 0, inc: 0 };
       if (t.type === 'expense') dayMap[t.date].exp += t.amount;
@@ -6167,7 +6168,7 @@ const App = {
   // Đã chi của 1 danh mục trong 1 tháng (ym = 'YYYY-MM')
   budgetSpent(catId, ym) {
     return this.state.transactions
-      .filter(t => t.type === 'expense' && t.categoryId === catId && t.date.startsWith(ym))
+      .filter(t => t.type === 'expense' && !t._adjustment && t.categoryId === catId && t.date.startsWith(ym))
       .reduce((s, t) => s + t.amount, 0);
   },
 
@@ -6346,7 +6347,7 @@ const App = {
     // 2) Top danh mục chi tháng này
     const catSpend = {};
     for (const t of txs) {
-      if (t.type === 'expense' && t.date.startsWith(ym)) {
+      if (t.type === 'expense' && !t._adjustment && t.date.startsWith(ym)) {
         catSpend[t.categoryId] = (catSpend[t.categoryId] || 0) + t.amount;
       }
     }
@@ -6409,7 +6410,7 @@ const App = {
 
     // 6) Ngân sách sắp vượt
     const overBudgets = (this.state.budgets || []).filter(b => {
-      const spent = txs.filter(t => t.type === 'expense' &&
+      const spent = txs.filter(t => t.type === 'expense' && !t._adjustment &&
         t.date.startsWith(ym) && t.categoryId === b.categoryId).reduce((s, t) => s + t.amount, 0);
       return b.amount > 0 && spent / b.amount >= 0.8;
     });
@@ -6668,7 +6669,7 @@ const App = {
     for (let i = 5; i >= 0; i--) {
       const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
       const ym = ymdLocal(d).slice(0, 7);
-      const monthSpent = txs.filter(t => t.type === 'expense' && t.categoryId === catId && t.date.startsWith(ym))
+      const monthSpent = txs.filter(t => t.type === 'expense' && !t._adjustment && t.categoryId === catId && t.date.startsWith(ym))
         .reduce((s, t) => s + t.amount, 0);
       const label = i === 0 ? `${d.getMonth() + 1}` : (d.getMonth() === 0 ? `1/${d.getFullYear()}` : `${d.getMonth() + 1}`);
       out.months.push({ label, ym, amount: monthSpent, isCurrent: i === 0 });
@@ -8116,6 +8117,8 @@ const App = {
     $('#setSync').onclick = () => this.doSync();
     $('#setExport').onclick = () => this.doExport();
     $('#setImport').onclick = () => this.doImport();
+    const restartBtn = $('#setRestartFrom');
+    if (restartBtn) restartBtn.onclick = () => this.openRestartFromDate();
     const auditBtn = $('#setBalanceAudit');
     if (auditBtn) auditBtn.onclick = () => this.openBalanceAudit();
     const restoreBtn = $('#setRestoreLost');
@@ -13011,6 +13014,8 @@ const App = {
       }
     }
     $('#txNote').value = tx.note || '';
+    const exclBox = $('#txExcludeReport');
+    if (exclBox) exclBox.checked = !!tx._adjustment;
     $('#txDelete').style.display = isNew ? 'none' : 'block';
     $('#txTitle').textContent = isNew ? 'Thêm giao dịch' : 'Sửa giao dịch';
 
@@ -13662,6 +13667,17 @@ const App = {
     }
     t.note = $('#txNote').value || '';
     t.bookId = t.bookId || this.state.currentBookId;
+    // "Không tính vào thu chi" — dùng chung cờ _adjustment với GD điều chỉnh số dư
+    const excl = $('#txExcludeReport');
+    if (excl && t.type !== 'transfer') {
+      if (excl.checked) {
+        t._adjustment = true;
+        if (!t._adjustmentReason) t._adjustmentReason = 'manual';
+      } else if (t._adjustment) {
+        delete t._adjustment;
+        delete t._adjustmentReason;
+      }
+    }
 
     if (t.amount <= 0) { QLT_UI.toast('Vui lòng nhập số tiền', { type: 'error' }); return; }
     if (!t.accountId) { QLT_UI.toast('Vui lòng chọn tài khoản', { type: 'error' }); return; }
@@ -13792,7 +13808,7 @@ const App = {
     // 1) Vượt ngưỡng ngân sách (50% / 80% / 100%)
     const budget = (this.state.budgets || []).find(b => b.categoryId === tx.categoryId && (b.amount || 0) > 0);
     if (budget) {
-      const spentNow = txs.filter(t => t.type === 'expense' && t.date.startsWith(ym) && t.categoryId === tx.categoryId)
+      const spentNow = txs.filter(t => t.type === 'expense' && !t._adjustment && t.date.startsWith(ym) && t.categoryId === tx.categoryId)
         .reduce((s, t) => s + t.amount, 0);
       // spentBefore = trừ tx mới + cộng oldSnap (nếu sửa và cùng category/tháng)
       let spentBefore = spentNow - tx.amount;
@@ -13852,12 +13868,12 @@ const App = {
     }
 
     // 3) Tổng chi hôm nay vượt trung bình ngày — ngưỡng giảm: 100k (thay 200k) + 1.5× (thay 2×)
-    const todayTotal = txs.filter(t => t.type === 'expense' && t.date === todayStr)
+    const todayTotal = txs.filter(t => t.type === 'expense' && !t._adjustment && t.date === todayStr)
       .reduce((s, t) => s + t.amount, 0);
     if (todayTotal >= 100000) {
       const days30 = new Date(now); days30.setDate(days30.getDate() - 30);
       const days30Str = ymdLocal(days30);
-      const past30 = txs.filter(t => t.type === 'expense' && t.date >= days30Str && t.date < todayStr);
+      const past30 = txs.filter(t => t.type === 'expense' && !t._adjustment && t.date >= days30Str && t.date < todayStr);
       if (past30.length >= 3) {
         const distinctDays = new Set(past30.map(t => t.date));
         const avgDaily = past30.reduce((s, t) => s + t.amount, 0) / Math.max(1, distinctDays.size);
@@ -17257,6 +17273,160 @@ const App = {
     }
   },
 
+  // ====== BẮT ĐẦU LẠI TỪ NGÀY ======
+  // Xoá mọi GD của SỔ ĐANG MỞ có ngày trước ngày chọn, KHÔNG cộng/trừ lại số dư ví (GD cũ
+  // bỏ ghi lâu nên số dư đã sai sẵn) → sau đó người dùng nhập số dư thật của từng ví.
+  // Giữ: ví, danh mục, ngân sách, định kỳ, sổ tiết kiệm, mục tiêu (giữ số đã góp),
+  // khoản vay còn mở cùng GD của nó. Chụp dữ liệu trước khi xoá để có thể lấy lại.
+
+  // GD nào sẽ bị xoá (hàm thuần để kiểm thử)
+  _restartPlan(txs, loans, bookId, startDate) {
+    const openLoanIds = new Set((loans || []).filter(l => l.status !== 'closed').map(l => l.id));
+    const del = [], keptLoan = [];
+    for (const t of txs || []) {
+      if (t.bookId !== bookId || !t.date || t.date >= startDate) continue;
+      if (t._loanId && openLoanIds.has(t._loanId)) { keptLoan.push(t); continue; }
+      del.push(t);
+    }
+    return { del, keptLoan };
+  },
+
+  async openRestartFromDate() {
+    const esc = s => this.escapeHtml(s == null ? '' : String(s));
+    const S = window.QLT_Store;
+    const bookId = this.state.currentBookId;
+    const book = (this.state.books || []).find(b => b.id === bookId);
+    const bookName = book?.name || 'Sổ chính';
+    const [allTx, loans] = await Promise.all([S.getAll('transactions'), S.getAll('loans')]);
+    const defDate = '2027-01-01';
+
+    // 1) Chọn ngày
+    const countFor = d => this._restartPlan(allTx, loans, bookId, d);
+    const preview = d => {
+      const p = countFor(d);
+      return `Sẽ xoá <b>${p.del.length}</b> giao dịch trước ${esc(this.formatDate(d))}` +
+        (p.keptLoan.length ? ` · giữ ${p.keptLoan.length} GD của khoản vay còn mở` : '');
+    };
+    const pending = QLT_UI.open({
+      title: '🔄 Bắt đầu lại từ ngày', html: true,
+      message: `<div style="text-align:left;font-size:13px;line-height:1.5">
+        <div style="margin-bottom:8px">Xoá các giao dịch cũ của sổ <b>${esc(bookName)}</b> để ghi lại từ đầu. Ví, danh mục, ngân sách, giao dịch định kỳ, sổ tiết kiệm, mục tiêu và khoản vay còn mở được giữ nguyên.</div>
+        <label style="display:block;font-weight:600;margin-bottom:4px">Ngày bắt đầu ghi lại</label>
+        <input type="date" id="qltRestartDate" class="fi" value="${defDate}" style="width:100%">
+        <div id="qltRestartCount" style="margin-top:8px;color:var(--text2)">${preview(defDate)}</div>
+        <div style="margin-top:8px;font-size:12px;color:var(--text3)">App sẽ chụp lại toàn bộ dữ liệu trước khi xoá — đổi ý thì lấy lại trong "🛟 Khôi phục dữ liệu bị mất".</div>
+      </div>`,
+      buttons: [{ label: 'Huỷ', value: null }, { label: 'Tiếp tục', variant: 'primary', value: true }]
+    });
+    setTimeout(() => {
+      const inp = document.getElementById('qltRestartDate');
+      if (inp) inp.oninput = inp.onchange = () => {
+        const c = document.getElementById('qltRestartCount');
+        if (c && /^\d{4}-\d{2}-\d{2}$/.test(inp.value)) c.innerHTML = preview(inp.value);
+      };
+    }, 0);
+    if (!await pending) return;
+    const startDate = document.getElementById('qltRestartDate')?.value || '';
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(startDate)) { QLT_UI.toast('Ngày không hợp lệ', { type: 'error' }); return; }
+    const plan = countFor(startDate);
+    if (!plan.del.length) { await QLT_UI.alert(`Không có giao dịch nào trước ${this.formatDate(startDate)} trong sổ ${bookName}.`, { title: 'Bắt đầu lại' }); return; }
+
+    // 2) Xác nhận lần cuối
+    if (!await QLT_UI.confirm(
+      `Xoá ${plan.del.length} giao dịch trước ${this.formatDate(startDate)} của sổ "${bookName}"?\n\nSố dư ví KHÔNG bị cộng/trừ lại — bước sau bạn nhập số dư thật của từng ví.`,
+      { okLabel: `Xoá ${plan.del.length} GD`, danger: true }
+    )) return;
+
+    // 3) Chụp lại + xoá
+    try {
+      await S.saveSnapshot(`Trước khi bắt đầu lại từ ${this.formatDate(startDate)}`);
+    } catch (e) {
+      await QLT_UI.alert('Không chụp lại được dữ liệu nên chưa xoá gì: ' + e.message, { title: 'Lỗi' });
+      return;
+    }
+    const delIds = new Set(plan.del.map(t => t.id));
+    QLT_UI.toast(`Đang xoá ${delIds.size} giao dịch…`, { duration: 2000 });
+    let done = 0;
+    try {
+      for (const id of delIds) { await S.del('transactions', id); done++; }
+      // Mục tiêu: giữ số tiền đã góp, chỉ bỏ liên kết tới GD đã xoá
+      for (const g of await S.getAll('goals')) {
+        let touched = false;
+        for (const c of (g.contributions || [])) {
+          if (c.txId && delIds.has(c.txId)) { c.txId = null; delete c._autoLinked; touched = true; }
+        }
+        if (touched) await S.put('goals', g);
+      }
+    } catch (e) {
+      await QLT_UI.alert(`Lỗi sau khi xoá ${done}/${delIds.size} GD: ${e.message}\n\nCó thể lấy lại trong "🛟 Khôi phục dữ liệu bị mất".`, { title: 'Lỗi' });
+    }
+
+    // 4) Đặt lại mốc số dư cho ví của sổ (GD đã xoá không còn tính vào lịch sử)
+    const remain = await S.getAll('transactions');
+    const effects = this._sumTxEffects(remain);
+    const accs = (await S.getAll('accounts')).filter(a => a.bookId === bookId && this._isBalanceAuditable(a));
+    for (const a of accs) {
+      a.openingBalance = Math.round((Number(a.balance) || 0) - (effects.get(a.id) || 0));
+      a._openingSetAt = Date.now();
+      await S.put('accounts', a);
+    }
+    try {
+      const mm = JSON.parse(localStorage.getItem('qlt_balance_mismatches') || '[]');
+      const ids = new Set(accs.map(a => a.id));
+      localStorage.setItem('qlt_balance_mismatches', JSON.stringify(mm.filter(x => !ids.has(x.accountId))));
+    } catch (_) {}
+    await this.reload();
+    this.switchTab(this.state.currentTab);
+
+    // 5) Nhập số dư thật của từng ví (đặt thẳng, KHÔNG tạo GD → biểu đồ thu chi sạch)
+    if (accs.length) {
+      const fmtSigned = v => (v < 0 ? '-' : '') + (fmtAmount(Math.abs(v)) || '0');
+      const rowsHtml = accs.map((a, i) => `
+        <div style="display:flex;align-items:center;gap:8px;padding:6px 0">
+          <span style="flex:1;min-width:0">${esc(a.name || 'Ví')}</span>
+          <input class="fi qltRestartBal" data-i="${i}" inputmode="numeric" value="${fmtSigned(Math.round(Number(a.balance) || 0))}" style="width:140px;text-align:right">
+        </div>`).join('');
+      const pendingBal = QLT_UI.open({
+        title: 'Số dư thật của từng ví', html: true,
+        message: `<div style="text-align:left;font-size:13px;line-height:1.5">
+          <div style="margin-bottom:6px">Nhập số dư <b>hiện tại</b> đúng như app ngân hàng / tiền mặt đang có. App đặt thẳng số dư, không tạo giao dịch nên không ảnh hưởng biểu đồ thu chi.</div>
+          ${rowsHtml}</div>`,
+        buttons: [{ label: 'Giữ như cũ', value: null }, { label: 'Lưu số dư', variant: 'primary', value: true }]
+      });
+      setTimeout(() => {
+        document.querySelectorAll('#qltDialogMsg .qltRestartBal').forEach(el => {
+          el.oninput = () => {
+            const neg = /^\s*-/.test(el.value);
+            const v = fmtAmount(el.value);
+            el.value = (neg ? '-' : '') + v;
+          };
+        });
+      }, 0);
+      if (await pendingBal) {
+        const inputs = $$('#qltDialogMsg .qltRestartBal');
+        for (const el of inputs) {
+          const a = accs[Number(el.dataset.i)];
+          if (!a) continue;
+          const digits = String(el.value || '').replace(/\D/g, '');
+          if (!digits) continue;
+          const v = (/^\s*-/.test(el.value) ? -1 : 1) * parseInt(digits, 10);
+          const fresh = await S.get('accounts', a.id);
+          if (!fresh) continue;
+          const diff = v - Math.round(Number(fresh.balance) || 0);
+          if (!diff) continue;
+          fresh.balance = v;
+          fresh.openingBalance = (typeof fresh.openingBalance === 'number' ? fresh.openingBalance : 0) + diff;
+          await S.put('accounts', fresh);
+        }
+      }
+    }
+
+    await this.reload();
+    this.switchTab(this.state.currentTab);
+    this.autoSync();
+    QLT_UI.toast(`✅ Đã xoá ${done} giao dịch cũ — bắt đầu ghi lại từ ${this.formatDate(startDate)}`, { type: 'success', duration: 4000 });
+  },
+
   // ====== TX FILTER NÂNG CAO ======
   _computeDateRange(f) {
     const today_ = today();
@@ -18845,7 +19015,7 @@ const App = {
     if (members.length === 0) return null;
 
     const allTxs = await window.QLT_Store.getAll('transactions');
-    const expenses = allTxs.filter(t => t.bookId === bookId && t.type === 'expense');
+    const expenses = allTxs.filter(t => t.bookId === bookId && t.type === 'expense' && !t._adjustment);
     const totalExpense = expenses.reduce((s, t) => s + t.amount, 0);
     const totalContrib = members.reduce((s, m) => s + (m.contribution || 0), 0);
     const n = members.length;
@@ -19078,8 +19248,8 @@ const App = {
     const inRange = t => !range || (t.date >= range.from && t.date <= range.to);
     const allTxs = rawTxs.filter(inRange);
 
-    const totIn = allTxs.filter(t => t.type === 'income').reduce((s, t) => s + t.amount, 0);
-    const totOut = allTxs.filter(t => t.type === 'expense').reduce((s, t) => s + t.amount, 0);
+    const totIn = allTxs.filter(t => this.isRealIncome(t)).reduce((s, t) => s + t.amount, 0);
+    const totOut = allTxs.filter(t => this.isRealExpense(t)).reduce((s, t) => s + t.amount, 0);
     const totBal = allAccs.reduce((s, a) => s + (a.balance || 0), 0);
 
     // Lọc giao dịch "đóng quỹ" (do app tự sinh từ thành viên) khỏi danh sách chi tiết — đã có trong khối Quyết toán
@@ -19258,8 +19428,8 @@ footer{padding:16px;color:#9aa39c;font-size:11px;text-align:center;border-top:1p
         const ta = a.time || '99:99', tb = b.time || '99:99';
         return ta.localeCompare(tb);
       });
-      const dIn = dayTxs.filter(t => t.type === 'income').reduce((s, t) => s + t.amount, 0);
-      const dOut = dayTxs.filter(t => t.type === 'expense').reduce((s, t) => s + t.amount, 0);
+      const dIn = dayTxs.filter(t => this.isRealIncome(t)).reduce((s, t) => s + t.amount, 0);
+      const dOut = dayTxs.filter(t => this.isRealExpense(t)).reduce((s, t) => s + t.amount, 0);
       return `
         <div class="day-block">
           <div class="day-head">

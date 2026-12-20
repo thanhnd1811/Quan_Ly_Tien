@@ -3455,6 +3455,7 @@ html[data-theme="dark"] .theme-chip-swatch{border-color:var(--surface)}
           <button id="setExport" class="btn btn-secondary btn-block">Xuất ra file JSON</button>
           <button id="setImport" class="btn btn-secondary btn-block">Nhập từ file JSON</button>
           <button id="setBalanceAudit" class="btn btn-secondary btn-block">🧮 Kiểm tra số dư</button>
+          <button id="setRestartFrom" class="btn btn-secondary btn-block">🔄 Bắt đầu lại từ ngày…</button>
           <button id="setRestoreLost" class="btn btn-secondary btn-block">🛟 Khôi phục dữ liệu bị mất</button>
         </div>
         <div class="settings-subhead">🏷️ Danh mục chuẩn</div>
@@ -4017,6 +4018,12 @@ html[data-theme="dark"] .tx-loc-badge{background:#1a3a5c;color:#7eb6e8}
       <div class="fg">
         <label class="fl">Ghi chú</label>
         <textarea id="txNote" class="fi" placeholder="(không bắt buộc)"></textarea>
+      </div>
+      <div class="fg" id="txExcludeWrap">
+        <label style="display:flex;gap:8px;align-items:flex-start;cursor:pointer;font-size:13px;line-height:1.4">
+          <input type="checkbox" id="txExcludeReport" style="margin-top:2px">
+          <span><b>Không tính vào thu chi</b><br><span style="color:var(--text3);font-size:12px">Dùng cho số dư ban đầu, điều chỉnh số dư… Vẫn cộng/trừ vào ví nhưng không hiện trong biểu đồ, báo cáo, ngân sách.</span></span>
+        </label>
       </div>
       <div class="fg">
         <label class="fl">Thẻ <span style="color:var(--text3);font-weight:400">(phân loại linh hoạt — vd #dulich, #congtac)</span></label>
