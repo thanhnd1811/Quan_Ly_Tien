@@ -204,7 +204,23 @@
     async put(store, obj) {
       if (!obj.id) obj.id = 'i_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
       obj._updatedAt = Date.now();
-      await tx(this.currentUser, store, 'readwrite', s => s.put(obj));
+      if (store === 'accounts' && typeof obj.openingBalance !== 'number') {
+        // Nhiều chỗ lưu lại ví từ bản sao cũ trong bộ nhớ (chưa có số dư mốc) → giữ mốc đang lưu,
+        // nếu không "Kiểm tra số dư" mất mốc và không phát hiện được lệch.
+        await tx(this.currentUser, store, 'readwrite', s => {
+          const r = s.get(obj.id);
+          r.onsuccess = () => {
+            const cur = r.result;
+            if (cur && typeof cur.openingBalance === 'number') {
+              obj.openingBalance = cur.openingBalance;
+              if (cur._openingSetAt) obj._openingSetAt = cur._openingSetAt;
+            }
+            s.put(obj);
+          };
+        });
+      } else {
+        await tx(this.currentUser, store, 'readwrite', s => s.put(obj));
+      }
       if (!(store === 'meta' && LOCAL_META_KEYS.includes(obj.id))) this.markDirty();
       return obj;
     },

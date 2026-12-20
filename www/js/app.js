@@ -1979,6 +1979,9 @@ const App = {
         }
       } catch (e) { console.warn('Recurring rules lỗi:', e); }
 
+      // Đặt số dư mốc cho ví chưa có (lần đầu sau khi cập nhật) rồi kiểm tra lệch ngầm
+      setTimeout(() => this._autoAuditBalances(), 8000);
+
       // Render home dưới TRƯỚC để khi unlock app sẵn sàng (lock screen z-index cao hơn)
       this.switchTab('home');
 
@@ -7796,6 +7799,7 @@ const App = {
           const acc = await window.QLT_Store.get('accounts', accId);
           if (!acc) return;
           acc.balance = (Number(acc.balance) || 0) + delta;
+          this._shiftOpening(acc, delta); // thay đổi không qua giao dịch → dời mốc theo
           await window.QLT_Store.put('accounts', acc);
         };
         await adj(orig.accountId, -sign * (orig.principal || 0));
@@ -7854,9 +7858,11 @@ const App = {
         await window.QLT_Store.del('transactions', tx.id);
       }
     } else {
-      const acc = this.state.accounts.find(a => a.id === loan.accountId);
+      const acc = await window.QLT_Store.get('accounts', loan.accountId); // bản mới nhất, không dùng bản cache
       if (acc) {
-        acc.balance += (loan.type === 'lend' ? +1 : -1) * loan.principal;
+        const d = (loan.type === 'lend' ? +1 : -1) * loan.principal;
+        acc.balance += d;
+        this._shiftOpening(acc, d);
         await window.QLT_Store.put('accounts', acc);
       }
     }
@@ -7869,9 +7875,11 @@ const App = {
           await window.QLT_Store.del('transactions', tx.id);
         }
       } else {
-        const pa = this.state.accounts.find(a => a.id === p.accountId);
+        const pa = await window.QLT_Store.get('accounts', p.accountId);
         if (pa) {
-          pa.balance += (loan.type === 'lend' ? -1 : +1) * p.amount;
+          const d = (loan.type === 'lend' ? -1 : +1) * p.amount;
+          pa.balance += d;
+          this._shiftOpening(pa, d);
           await window.QLT_Store.put('accounts', pa);
         }
       }
@@ -7988,9 +7996,11 @@ const App = {
         await window.QLT_Store.del('transactions', tx.id);
       }
     } else {
-      const acc = this.state.accounts.find(a => a.id === p.accountId);
+      const acc = await window.QLT_Store.get('accounts', p.accountId);
       if (acc) {
-        acc.balance += (loan.type === 'lend' ? -1 : +1) * p.amount;
+        const d = (loan.type === 'lend' ? -1 : +1) * p.amount;
+        acc.balance += d;
+        this._shiftOpening(acc, d);
         await window.QLT_Store.put('accounts', acc);
       }
     }
@@ -8106,6 +8116,8 @@ const App = {
     $('#setSync').onclick = () => this.doSync();
     $('#setExport').onclick = () => this.doExport();
     $('#setImport').onclick = () => this.doImport();
+    const auditBtn = $('#setBalanceAudit');
+    if (auditBtn) auditBtn.onclick = () => this.openBalanceAudit();
     const restoreBtn = $('#setRestoreLost');
     if (restoreBtn) restoreBtn.onclick = () => this.openRestoreLost();
     const showOnb = $('#setShowOnboard');
@@ -16016,6 +16028,11 @@ const App = {
     if (isNew || a.accountType === 'savings') {
       a.balance = readAmount($('#accBalance'));
     }
+    // Ví thanh toán mới: số dư ban đầu chính là mốc để "Kiểm tra số dư" tính lại
+    if (isNew && a.accountType !== 'savings') {
+      a.openingBalance = Number(a.balance) || 0;
+      a._openingSetAt = Date.now();
+    }
 
     if (a.accountType === 'savings') {
       a.interestRate = parseFloat($('#accInterestRate').value) || 0;
@@ -16746,6 +16763,7 @@ const App = {
       await this.reload();
       this.switchTab(this.state.currentTab);
       QLT_UI.toast(r && r.pulled > 0 ? `Đồng bộ thành công · nhận ${r.pulled} thay đổi từ Drive` : 'Đồng bộ thành công', { type: 'success' });
+      if (r && r.pulled > 0) this._autoAuditBalances();
     } catch (e) {
       QLT_UI.alert('Đồng bộ lỗi: ' + e.message, { title: 'Lỗi đồng bộ' });
     }
@@ -16768,6 +16786,7 @@ const App = {
         await this.reload();
         // Không vẽ lại khi đang mở form/modal để không mất nội dung đang nhập
         if (!document.querySelector('.modal.open')) this.switchTab(this.state.currentTab);
+        this._autoAuditBalances();
       }
       return r;
     } catch (e) {
@@ -17034,6 +17053,16 @@ const App = {
           if (restoredAcc.has(t.accountId)) t.accountId = null;
           if (restoredAcc.has(t.toAccountId)) t.toAccountId = null;
           if (t.accountId || t.toAccountId) await this.applyBalanceDelta(t, +1);
+        } else if (!fixBalance && m.s === 'transactions') {
+          // Người dùng giữ số dư hiện tại → dời mốc để "Kiểm tra số dư" không báo lệch
+          for (const [accId, eff] of this._sumTxEffects([copy])) {
+            if (restoredAcc.has(accId)) continue;
+            const acc = await S.get('accounts', accId);
+            if (acc && typeof acc.openingBalance === 'number') {
+              acc.openingBalance -= eff;
+              await S.put('accounts', acc);
+            }
+          }
         }
       }
     } catch (e) {
@@ -17043,6 +17072,189 @@ const App = {
     this.switchTab(this.state.currentTab);
     this.autoSync();
     QLT_UI.toast(`✅ Đã khôi phục ${chosen.length} mục`, { type: 'success' });
+  },
+
+  // ====== KIỂM TRA SỐ DƯ ======
+  // Số dư ví được lưu sẵn và cộng/trừ dần theo từng GD → lỗi cộng trừ hoặc đồng bộ 2 máy
+  // có thể làm lệch mà không ai biết. Ví thanh toán giữ thêm "số dư mốc" (openingBalance):
+  //   số dư đúng = mốc + Σ ảnh hưởng của mọi GD lên ví đó
+  // Sổ tiết kiệm không kiểm tra (gốc nhập tay, không đi qua GD).
+
+  // Tổng ảnh hưởng của danh sách GD lên từng ví — cùng quy tắc với applyBalanceDelta
+  _sumTxEffects(txs) {
+    const m = new Map();
+    const add = (id, v) => { if (id && v) m.set(id, (m.get(id) || 0) + v); };
+    for (const t of txs || []) {
+      const amt = Number(t.amount) || 0;
+      if (t.type === 'transfer') {
+        if (t.accountId === t.toAccountId) continue;
+        add(t.accountId, -amt);
+        add(t.toAccountId, +amt);
+      } else if (t.accountId) {
+        add(t.accountId, t.type === 'income' ? amt : -amt);
+      }
+    }
+    return m;
+  },
+
+  _isBalanceAuditable(a) {
+    return a && a.accountType !== 'savings' && !a.savingsClosed;
+  },
+
+  // Thay đổi số dư KHÔNG qua giao dịch (khoản vay kiểu cũ…) → dời mốc cùng lượng
+  _shiftOpening(acc, delta) {
+    if (acc && typeof acc.openingBalance === 'number' && delta) acc.openingBalance += delta;
+  },
+
+  // Ví chưa có mốc (ví tạo từ bản cũ, ví mặc định…) → lấy số dư hiện tại làm mốc
+  // Tính mốc 2 lần cách nhau 1,5s, chỉ lưu khi khớp — nếu đúng lúc đó một GD đang lưu dở
+  // (số dư đã đổi mà GD chưa ghi) thì mốc sẽ sai vĩnh viễn.
+  async _ensureOpeningBalances(accounts, effects) {
+    const S = window.QLT_Store;
+    accounts = accounts || await S.getAll('accounts');
+    const need = accounts.filter(a => this._isBalanceAuditable(a) && typeof a.openingBalance !== 'number');
+    if (!need.length) return [];
+    effects = effects || this._sumTxEffects(await S.getAll('transactions'));
+    const cand = new Map(need.map(a => [a.id, Math.round((Number(a.balance) || 0) - (effects.get(a.id) || 0))]));
+    await new Promise(r => setTimeout(r, 1500));
+    const effects2 = this._sumTxEffects(await S.getAll('transactions'));
+    const fresh = [];
+    for (const a0 of need) {
+      const a = await S.get('accounts', a0.id);
+      if (!a || typeof a.openingBalance === 'number') continue;
+      const v = Math.round((Number(a.balance) || 0) - (effects2.get(a.id) || 0));
+      if (v !== cand.get(a.id)) continue; // đang có GD lưu dở → để lần sau
+      a.openingBalance = v;
+      a._openingSetAt = Date.now();
+      await S.put('accounts', a);
+      Object.assign(a0, a);
+      fresh.push(a.id);
+    }
+    return fresh;
+  },
+
+  // Trả về từng ví: số đang hiện, số tính theo GD, chênh lệch
+  async auditBalances() {
+    const S = window.QLT_Store;
+    let accounts = await S.getAll('accounts');
+    let effects = this._sumTxEffects(await S.getAll('transactions'));
+    const freshIds = new Set(await this._ensureOpeningBalances(accounts, effects));
+    if (freshIds.size) { // đã chờ 1,5s → đọc lại cho đồng nhất
+      accounts = await S.getAll('accounts');
+      effects = this._sumTxEffects(await S.getAll('transactions'));
+    }
+    const books = new Map((this.state.books || []).map(b => [b.id, b.name]));
+    const rows = [];
+    for (const a of accounts) {
+      if (!this._isBalanceAuditable(a) || typeof a.openingBalance !== 'number') continue;
+      const stored = Math.round(Number(a.balance) || 0);
+      const eff = effects.get(a.id) || 0;
+      const expected = Math.round(a.openingBalance + eff);
+      rows.push({
+        acc: a, stored, expected, eff,
+        diff: stored - expected,
+        fresh: freshIds.has(a.id),
+        bookName: books.get(a.bookId) || ''
+      });
+    }
+    return rows;
+  },
+
+  async openBalanceAudit() {
+    const esc = s => this.escapeHtml(s == null ? '' : String(s));
+    const S = window.QLT_Store;
+    let rows;
+    try { rows = await this.auditBalances(); }
+    catch (e) { await QLT_UI.alert('Không kiểm tra được: ' + e.message, { title: 'Lỗi' }); return; }
+
+    const bad = rows.filter(r => Math.abs(r.diff) >= 1);
+    const freshCount = rows.filter(r => r.fresh).length;
+    const multiBook = new Set(rows.map(r => r.acc.bookId)).size > 1;
+    const nameOf = r => esc(r.acc.name || 'Ví') + (multiBook && r.bookName ? ` <span style="color:var(--text3)">· ${esc(r.bookName)}</span>` : '');
+    const freshNote = freshCount
+      ? `<div style="margin-top:10px;font-size:12px;color:var(--text2)">ℹ️ ${freshCount} ví kiểm tra lần đầu: app lấy số dư đang hiện làm mốc. Từ giờ mọi chênh lệch phát sinh sẽ được phát hiện. Nếu số đang hiện chưa khớp ngân hàng, hãy dùng "Điều chỉnh số dư" trong ví đó.</div>`
+      : '';
+
+    if (!rows.length) {
+      await QLT_UI.alert('Chưa có ví thanh toán nào để kiểm tra (sổ tiết kiệm không tính).', { title: 'Kiểm tra số dư' });
+      return;
+    }
+    if (!bad.length) {
+      const list = rows.map(r => `<div style="display:flex;justify-content:space-between;gap:8px;padding:4px 0"><span>✅ ${nameOf(r)}</span><b>${fmt(r.stored)} đ</b></div>`).join('');
+      await QLT_UI.open({
+        title: 'Kiểm tra số dư', html: true,
+        message: `<div style="text-align:left;font-size:13px"><div style="margin-bottom:8px">Số dư của cả <b>${rows.length}</b> ví khớp với lịch sử giao dịch.</div>${list}${freshNote}</div>`,
+        buttons: [{ label: 'Đóng', variant: 'primary', value: true }]
+      });
+      return;
+    }
+
+    const items = bad.map((r, i) => `
+      <label style="display:flex;gap:8px;align-items:flex-start;padding:8px 0;border-top:1px solid var(--border, #eee);cursor:pointer">
+        <input type="checkbox" class="qltBalAuditItem" value="${i}" checked style="margin-top:3px">
+        <span style="flex:1;min-width:0">
+          <b>${nameOf(r)}</b><br>
+          <span style="font-size:12px;color:var(--text2)">Đang hiện: <b>${fmt(r.stored)} đ</b> · Theo giao dịch: <b>${fmt(r.expected)} đ</b></span><br>
+          <span style="font-size:12px;color:${r.diff > 0 ? 'var(--pos)' : 'var(--danger)'}">Lệch ${r.diff > 0 ? '+' : '−'}${fmt(Math.abs(r.diff))} đ</span>
+        </span>
+      </label>`).join('');
+    const choice = await QLT_UI.open({
+      title: `⚠️ ${bad.length} ví bị lệch số dư`, html: true,
+      message: `<div style="text-align:left;font-size:13px;line-height:1.5">
+        <div style="margin-bottom:6px">"Theo giao dịch" = số dư mốc + tổng thu − tổng chi ± chuyển khoản của ví. Lệch thường do đồng bộ giữa 2 máy hoặc lỗi cộng trừ ở bản cũ.</div>
+        <div style="font-size:12px;color:var(--text2);margin-bottom:4px">• <b>Sửa theo giao dịch</b>: đổi số dư thành số tính từ giao dịch.<br>• <b>Giữ số đang hiện</b>: khi bạn chắc số đang hiện đúng với ngân hàng — app đặt lại mốc, không đổi số dư.</div>
+        ${items}${freshNote}</div>`,
+      buttons: [
+        { label: 'Để sau', value: null },
+        { label: 'Giữ số đang hiện', value: 'keep' },
+        { label: 'Sửa theo giao dịch', variant: 'primary', value: 'fix' }
+      ]
+    });
+    if (!choice) return;
+    const picked = $$('#qltDialogMsg .qltBalAuditItem').filter(el => el.checked).map(el => bad[Number(el.value)]);
+    if (!picked.length) { QLT_UI.toast('Chưa chọn ví nào'); return; }
+    try {
+      for (const r of picked) {
+        const acc = await S.get('accounts', r.acc.id);
+        if (!acc) continue;
+        if (choice === 'fix') acc.balance = r.expected;
+        else acc.openingBalance = Math.round((Number(acc.balance) || 0) - r.eff);
+        acc._openingSetAt = acc._openingSetAt || Date.now();
+        await S.put('accounts', acc);
+      }
+    } catch (e) {
+      await QLT_UI.alert('Lỗi khi lưu: ' + e.message, { title: 'Lỗi' });
+    }
+    this._balanceAuditWarned = null;
+    await this.reload();
+    this.switchTab(this.state.currentTab);
+    this.autoSync();
+    QLT_UI.toast(choice === 'fix' ? `✅ Đã sửa số dư ${picked.length} ví theo giao dịch` : `✅ Đã đặt lại mốc cho ${picked.length} ví`, { type: 'success' });
+  },
+
+  // Tự kiểm tra sau khi nhận dữ liệu từ máy khác. Chỉ báo khi lệch còn nguyên sau vài giây
+  // (tránh báo nhầm lúc một GD đang lưu dở), mỗi kiểu lệch báo 1 lần / phiên.
+  async _autoAuditBalances() {
+    if (this._autoAuditRunning) return;
+    this._autoAuditRunning = true;
+    try {
+      const sig = rows => rows.filter(r => Math.abs(r.diff) >= 1).map(r => r.acc.id + ':' + r.diff).sort().join('|');
+      const first = sig(await this.auditBalances());
+      if (!first) return;
+      await new Promise(r => setTimeout(r, 3000));
+      const second = sig(await this.auditBalances());
+      if (!second || second !== first || second === this._balanceAuditWarned) return;
+      this._balanceAuditWarned = second;
+      const n = second.split('|').length;
+      QLT_UI.toast(`⚠️ ${n} ví có số dư không khớp lịch sử giao dịch`, {
+        type: 'warn', duration: 8000,
+        action: { label: 'Kiểm tra', callback: () => this.openBalanceAudit() }
+      });
+    } catch (e) {
+      console.warn('[BalanceAudit] auto fail', e);
+    } finally {
+      this._autoAuditRunning = false;
+    }
   },
 
   // ====== TX FILTER NÂNG CAO ======
