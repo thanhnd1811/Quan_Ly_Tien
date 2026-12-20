@@ -88,6 +88,10 @@ jobs:
 
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          # Gói 'tools' (mặc định của action) đã bị gỡ khỏi cmdline-tools mới → sdkmanager lỗi.
+          # Gradle tự tải platforms/build-tools khi cần.
+          packages: 'platform-tools'
 
       - name: Install dependencies
         run: npm install
