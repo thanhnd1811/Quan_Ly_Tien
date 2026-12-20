@@ -102,12 +102,13 @@
         if (Math.abs(v) >= 1000) return Math.round(v / 1000) + 'k';
         return Math.round(v) + '';
       };
+      const escH = s => String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
       const buildBarTooltip = (d) => {
         const inc = d.income || 0;
         const exp = d.expense || 0;
         const profit = Math.max(0, inc - exp);
         const loss = Math.max(0, exp - inc);
-        return `<div style="font-weight:700;margin-bottom:4px">${d.label || ''}</div>` +
+        return `<div style="font-weight:700;margin-bottom:4px">${escH(d.label || '')}</div>` +
           (inc > 0 ? `<div style="color:#52b788">▲ Thu: ${fmtN(inc)} đ</div>` : '') +
           (exp > 0 ? `<div style="color:#ff8a7a">▼ Chi: ${fmtN(exp)} đ</div>` : '') +
           (profit > 0 ? `<div style="color:#9be8b8">+ Lợi: ${fmtN(profit)} đ</div>` : '') +
@@ -293,7 +294,7 @@
           document.body.appendChild(tip);
         }
         tip.innerHTML =
-          `<div style="font-weight:700;margin-bottom:2px">${slice.label || slice.name || ''}</div>` +
+          `<div style="font-weight:700;margin-bottom:2px">${String(slice.label || slice.name || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')}</div>` +
           `<div>${fmtN(slice.value)} đ · <strong>${pct}%</strong></div>`;
         tip.style.left = clientX + 'px';
         tip.style.top = clientY + 'px';

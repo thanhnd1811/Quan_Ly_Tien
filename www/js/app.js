@@ -1330,7 +1330,7 @@ const App = {
     const hint = document.getElementById('profileGoogleHint');
     if (u?.name) {
       hint.style.display = 'block';
-      hint.innerHTML = `ℹ️ Bạn đã đăng nhập Google (<b>${u.name}</b>). Tên + avatar bạn đặt ở đây sẽ override hồ sơ Google.`;
+      hint.innerHTML = `ℹ️ Bạn đã đăng nhập Google (<b>${this.escapeHtml(u.name || '')}</b>). Tên + avatar bạn đặt ở đây sẽ override hồ sơ Google.`;
     } else {
       hint.style.display = 'none';
     }
@@ -2034,7 +2034,10 @@ const App = {
         const AppPlugin = window.Capacitor?.Plugins?.App;
         if (AppPlugin) {
           AppPlugin.addListener('appStateChange', ({ isActive }) => {
-            if (!isActive) return;
+            if (!isActive) {
+              try { window.QLT_Lock?.onBackground?.(); } catch (_) {}
+              return;
+            }
             // App vừa active lại
             if (window.QLT_Lock && window.QLT_Lock.shouldLockOnResume()) {
               window.QLT_Lock.showVerify(() => {});
@@ -4030,8 +4033,8 @@ const App = {
           ${svgIcon(cat.icon || 'other')}
         </div>
         <div class="tx-info">
-          <div class="tx-cat">${cat.name || 'Không rõ'} ${photoBadge}${tagsHtml}</div>
-          <div class="tx-meta">${this.formatDateTime(t)} · ${acc.name || ''} ${t.note ? '· ' + this.escapeHtml(t.note) : ''}${locHtml}</div>
+          <div class="tx-cat">${this.escapeHtml(cat.name || 'Không rõ')} ${photoBadge}${tagsHtml}</div>
+          <div class="tx-meta">${this.formatDateTime(t)} · ${this.escapeHtml(acc.name || '')} ${t.note ? '· ' + this.escapeHtml(t.note) : ''}${locHtml}</div>
         </div>
         <div class="tx-amount ${colorClass}">${sign}${fmt(t.amount)}</div>
       </div>
@@ -6554,7 +6557,7 @@ const App = {
           const cls = d.diff > 0 ? 'up' : 'down';
           const pctStr = pct != null ? `${pct}%` : 'mới';
           return `<div class="forecast-driver-row">
-            <span class="forecast-driver-name">${d.name}</span>
+            <span class="forecast-driver-name">${this.escapeHtml(d.name || '')}</span>
             <span class="forecast-driver-amt">${fmt(d.curSum)} đ</span>
             <span class="forecast-driver-diff ${cls}">${arrow} ${pctStr}</span>
           </div>`;

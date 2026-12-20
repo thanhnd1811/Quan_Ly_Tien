@@ -135,14 +135,15 @@
 
   // Gọi Gemini với timeout + 1 lần retry
   async function geminiCall(apiKey, model, body, retry = 1) {
-    const url = `${ENDPOINT}/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`;
+    // Khoá API gửi qua header thay vì query string (?key=…) — URL dễ lọt vào log/lịch sử
+    const url = `${ENDPOINT}/models/${model}:generateContent`;
     const ac = new AbortController();
     const tid = setTimeout(() => ac.abort(), TIMEOUT_MS);
     let res;
     try {
       res = await fetch(url, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
         body: JSON.stringify(body),
         signal: ac.signal
       });

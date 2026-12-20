@@ -4552,8 +4552,13 @@ html[data-theme="dark"] .tx-loc-badge{background:#1a3a5c;color:#7eb6e8}
     <div class="lock-key fn" data-k="back">⌫</div>
   </div>
   <button id="lockForgotBtn" type="button" style="margin-top:18px;background:transparent;border:1px solid rgba(255,255,255,.35);color:#fff;padding:10px 18px;border-radius:24px;font-size:13px;font-weight:600;cursor:pointer;backdrop-filter:blur(8px)">🔓 Quên PIN — mở khoá qua Google</button>
-  <div class="lock-foot" id="lockFoot">PIN mất → bấm nút trên để xác minh bằng Google đã từng đăng nhập, hoặc xoá dữ liệu app từ Android Settings.</div>
+  <div class="lock-foot" id="lockFoot">PIN mất → bấm nút trên và đăng nhập đúng tài khoản Google đã đặt PIN, hoặc xoá dữ liệu app từ Android Settings.</div>
 </div>
+<script>
+  // Che màn hình ngay khi trang vừa tải nếu đã bật khoá PIN — trước đây số dư hiện ra
+  // vài trăm ms trước khi app khởi động xong và mở màn khoá.
+  try { if (localStorage.getItem('qlt_lock_enabled') === 'true') document.getElementById('lockScreen').classList.add('open'); } catch (_) {}
+</script>
 
 <script src="js/app-version.js"></script>
 <script src="js/config.js"></script>

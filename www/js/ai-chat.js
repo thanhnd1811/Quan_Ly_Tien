@@ -933,8 +933,11 @@ VÍ DỤ TRẢ LỜI (theo nhóm câu hỏi):
           for (const call of r.toolCalls) {
             toolsUsed.push(call.name);
             try {
-              const fn = ToolExec[call.name];
-              if (!fn) {
+              // Chỉ cho AI gọi đúng các hàm đã khai báo (trước đây gọi được mọi thuộc tính
+              // của ToolExec, kể cả hàm nội bộ như _findCatByKeyword)
+              const allowed = tools.some(t => t.name === call.name);
+              const fn = allowed && Object.prototype.hasOwnProperty.call(ToolExec, call.name) ? ToolExec[call.name] : null;
+              if (typeof fn !== 'function') {
                 toolResults.push({ name: call.name, response: { error: 'Unknown function' } });
                 continue;
               }
