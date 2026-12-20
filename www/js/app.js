@@ -110,7 +110,7 @@ const QLT_UI = (() => {
     }, ms);
 
     // Haptic feedback theo type — silent if disabled (qlt_haptic_off)
-    if (!localStorage.getItem('qlt_haptic_off') === '1' && navigator.vibrate) {
+    if (localStorage.getItem('qlt_haptic_off') !== '1' && navigator.vibrate) {
       try {
         if (opts.type === 'success') navigator.vibrate([10, 30, 10]);
         else if (opts.type === 'error') navigator.vibrate([40, 60, 40, 60]);
@@ -322,7 +322,7 @@ function normalizeVi(s) {
 // Map từ chữ → số (cho cụm "một triệu", "hai trăm nghìn", v.v.)
 const VI_DIGIT_WORDS = {
   'khong': 0, 'mot': 1, 'hai': 2, 'ba': 3, 'bon': 4, 'tu': 4,
-  'nam': 5, 'sau': 6, 'bay': 7, 'tam': 8, 'chin': 9, 'muoi': 10,
+  'nam': 5, 'lam': 5, 'nham': 5, 'sau': 6, 'bay': 7, 'tam': 8, 'chin': 9, 'muoi': 10,
   'tram': 100, 'nghin': 1000, 'ngan': 1000, 'trieu': 1000000, 'ty': 1000000000
 };
 
@@ -379,13 +379,19 @@ function parseVoiceAmount(text) {
   // 4) Cụm bằng chữ: "một triệu hai", "hai trăm nghìn"
   // Tách từ, scan tuần tự, tích luỹ
   const words = t.split(/[\s,.]+/).filter(Boolean);
-  let total = 0, current = 0, anyDigit = false;
+  let total = 0, current = 0, anyDigit = false, prevDigit = null;
   for (const w of words) {
     if (VI_DIGIT_WORDS[w] != null) {
       const v = VI_DIGIT_WORDS[w];
       anyDigit = true;
       if (v < 10) {
         current = current === 0 ? v : current + v;
+        prevDigit = v;
+        continue;
+      } else if (v === 10) {
+        // "năm mươi" = 5×10 (chữ số đứng trước nhân 10); "mười lăm" = 10 + 5.
+        // Trước đây "mươi" bị coi như nghìn/triệu → "năm mươi nghìn" ra 1.050.
+        current += prevDigit != null ? prevDigit * 9 : 10;
       } else if (v === 100) {
         current = (current || 1) * 100;
       } else {
@@ -393,6 +399,7 @@ function parseVoiceAmount(text) {
         total += (current || 1) * v;
         current = 0;
       }
+      prevDigit = null;
     } else if (/^\d+$/.test(w)) {
       anyDigit = true;
       current += parseInt(w, 10);
@@ -722,7 +729,12 @@ const QLT_Calc = (() => {
         justCalc = true; lastWasOp = false;
       }
       // Cam kết kết quả ngay khi bấm =
-      const final = Math.max(0, Math.round(Math.abs(Number(display) || 0)));
+      // Kết quả âm: không tự đổi thành số dương (trước đây 50.000 − 80.000 điền 30.000)
+      const rawRes = Math.round(Number(display) || 0);
+      if (rawRes < 0) {
+        try { QLT_UI.toast('Kết quả âm — số tiền phải lớn hơn 0', { type: 'error' }); } catch (_) {}
+      }
+      const final = Math.max(0, rawRes);
       if (_input) {
         _input.value = final ? Number(final).toLocaleString('vi-VN') : '';
         try {
@@ -1770,9 +1782,11 @@ const App = {
     };
     document.getElementById('onboardSkip').onclick = () => this.closeOnboarding(true);
     // Swipe gesture đơn giản
+    // Gán qua ontouch* (thay vì addEventListener) để mở lại màn giới thiệu không gắn thêm
+    // handler cũ — trước đây vuốt 1 lần nhảy nhiều trang.
     let touchStart = null;
-    modal.addEventListener('touchstart', e => { touchStart = e.touches[0].clientX; }, { passive: true });
-    modal.addEventListener('touchend', e => {
+    modal.ontouchstart = e => { touchStart = e.touches[0].clientX; };
+    modal.ontouchend = e => {
       if (touchStart == null) return;
       const dx = e.changedTouches[0].clientX - touchStart;
       if (Math.abs(dx) > 60) {
@@ -1780,7 +1794,7 @@ const App = {
         if (dx > 0 && cur > 0) { cur--; apply(); }
       }
       touchStart = null;
-    }, { passive: true });
+    };
 
     modal.classList.add('open');
   },
@@ -2244,8 +2258,9 @@ const App = {
       }, { passive: true });
     });
 
-    // Pull-to-refresh — chỉ apply cho home + accounts + transactions
-    const ptrTabs = ['home', 'accounts', 'transactions'];
+    // Pull-to-refresh — accounts + transactions. Trang chủ đã có _initPullToRefresh riêng
+    // (trước đây gắn cả 2 → kéo 1 lần chạy 2 lần reload + 2 lần đồng bộ).
+    const ptrTabs = ['accounts', 'transactions'];
     document.querySelectorAll('.scroll-body').forEach(body => {
       const screen = body.closest('.screen');
       if (!screen) return;
@@ -3614,7 +3629,9 @@ const App = {
   _findTransferPair(parsedSms, newAcc) {
     const PAIR_WINDOW_MS = 3 * 60 * 1000;
     const wantedType = parsedSms.type === 'income' ? 'expense' : 'income';
-    const now = Date.now();
+    // So với THỜI ĐIỂM NH GỬI thông báo (không phải lúc app xử lý) — trước đây mở app
+    // sau >3 phút thì 2 thông báo chuyển tiền không bao giờ được ghép.
+    const now = Number(parsedSms.date) || Date.now();
     return (this.state.transactions || []).find(t => {
       if (t.type !== wantedType) return false;
       if (t.amount !== parsedSms.amount) return false;
@@ -10996,7 +11013,7 @@ const App = {
       time: String(_now.getHours()).padStart(2, '0') + ':' + String(_now.getMinutes()).padStart(2, '0'),
       accountId: m.accountId,
       categoryId: null,
-      note: `Điều chỉnh khớp số dư NH (${this.escapeHtml(m.accountName || '')})`,
+      note: `Điều chỉnh khớp số dư NH (${m.accountName || ''})`,
       bookId: this.state.currentBookId,
       _adjustment: true, // flag để loại khỏi báo cáo chi/thu thật
       _adjustmentReason: 'bank_reconcile'
@@ -11005,9 +11022,10 @@ const App = {
       await this.applyBalanceDelta(tx, +1);
       await window.QLT_Store.put('transactions', tx);
       await this.reload();
-      // Mark mismatch as resolved
+      // Mark mismatch as resolved — cả các cảnh báo cũ cùng ví (đã được điều chỉnh gộp)
       m.dismissed = true;
       m.adjusted = true;
+      for (const x of all) if (x.accountId === m.accountId && !x.dismissed) x.dismissed = true;
       localStorage.setItem('qlt_balance_mismatches', JSON.stringify(all));
       // Đóng alert
       const alertModal = document.querySelector('.modal.open');
@@ -12118,6 +12136,11 @@ const App = {
 
     await this.applyBalanceDelta(tx, +1);
     const saved = await window.QLT_Store.put('transactions', tx);
+    // Đưa ngay vào state để thông báo kế tiếp trong CÙNG lượt quét thấy được
+    // (ghép cặp chuyển khoản giữa 2 ví của mình, chống trùng) — state chỉ reload sau vòng lặp.
+    if (saved?.id && Array.isArray(this.state.transactions) && !this.state.transactions.some(t => t.id === saved.id)) {
+      this.state.transactions.push(saved);
+    }
 
     // Auto-link vào mục tiêu tiết kiệm nếu account đích khớp linkedAccountId
     // (vd: SMS chuyển tiền vào MB Bank, có goal link MB Bank → tự ghi đóng góp)
@@ -12149,9 +12172,15 @@ const App = {
         const appBalance = freshAcc?.balance || 0;
         const bankBalance = parsedSms.balance;
         const diff = appBalance - bankBalance; // dương = app dư hơn, âm = app thiếu hơn
-        if (Math.abs(diff) >= 1000) {
+        // Số dư NH mới nhất là chuẩn → bỏ các cảnh báo CŨ chưa xử lý của ví này
+        // (trước đây mỗi thông báo thêm 1 cảnh báo cùng khoản lệch → bấm "Điều chỉnh"
+        //  nhiều cái thì số dư bị chỉnh quá tay theo chiều ngược lại).
+        let mismatches = JSON.parse(localStorage.getItem('qlt_balance_mismatches') || '[]')
+          .filter(x => x.accountId !== acc.id || x.dismissed);
+        if (Math.abs(diff) < 1000) {
+          localStorage.setItem('qlt_balance_mismatches', JSON.stringify(mismatches));
+        } else {
           // Lưu mismatch vào localStorage để show banner / settings
-          const mismatches = JSON.parse(localStorage.getItem('qlt_balance_mismatches') || '[]');
           mismatches.unshift({
             id: 'mm_' + Date.now(),
             ts: Date.now(),
@@ -17234,7 +17263,9 @@ const App = {
       for (const txs of groups.values()) {
         if (txs.length <= 1) continue;
         // Sort by createdAt asc — giữ bản đầu tiên, xoá phần còn lại
-        txs.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+        // GD định kỳ cũ không có createdAt → dùng thời điểm sửa cuối làm thứ tự dự phòng
+        const ord = t => t.createdAt || (typeof t._updatedAt === 'number' ? t._updatedAt : Date.parse(t._updatedAt || '')) || 0;
+        txs.sort((a, b) => ord(a) - ord(b));
         for (let i = 1; i < txs.length; i++) {
           const t = txs[i];
           try {
@@ -17263,7 +17294,9 @@ const App = {
   async runRecurringRules() {
     // Mutex: tránh race giữa init() + saveRecurring() (cả 2 đều gọi hàm này).
     // Concurrent run có thể đọc lastRunDate cũ trước khi bản kia kịp save → dup tx.
-    if (this._runRecurringRulesLock) return 0;
+    // Đang chạy → hẹn chạy lại ngay khi xong (trước đây trả 0 và bỏ luôn: lưu quy tắc mới
+    // đúng lúc app đang khởi động thì các kỳ đã đến hạn phải chờ lần mở app sau).
+    if (this._runRecurringRulesLock) { this._rerunRecurring = true; return 0; }
     this._runRecurringRulesLock = true;
 
     try {
@@ -17354,10 +17387,12 @@ const App = {
             categoryId: rule.type !== 'transfer' ? rule.categoryId : null,
             note: rule.note || rule.name,
             bookId: rule.bookId,
+            createdAt: Date.now(),
             _recurringRuleId: rule.id
           };
-          await this.applyBalanceDelta(tx, +1);
+          // Lưu GD trước rồi mới cộng/trừ số dư: lỗi lúc lưu thì số dư không bị lệch
           await window.QLT_Store.put('transactions', tx);
+          await this.applyBalanceDelta(tx, +1);
           existingKeys.add(dupKey);
           created++;
           txAdded++;
@@ -17375,6 +17410,15 @@ const App = {
       return created;
     } finally {
       this._runRecurringRulesLock = false;
+      if (this._rerunRecurring) {
+        this._rerunRecurring = false;
+        setTimeout(async () => {
+          try {
+            const n = await this.runRecurringRules();
+            if (n > 0) { await this.reload(); this.autoSync?.(); }
+          } catch (e) { console.warn('[Recurring] rerun fail', e); }
+        }, 0);
+      }
     }
   },
 
@@ -18635,11 +18679,10 @@ const App = {
       await window.QLT_Store.populateBookDefaults(saved.id);
       window.QLT_Store.setCurrentBookId(saved.id);
     }
-    // Sync members ↔ giao dịch đóng quỹ
-    if (!isNew) {
-      await this.syncMemberTransactions(saved.id, saved.members, this.state._origMembers || []);
-      await window.QLT_Store.put('books', saved);
-    }
+    // Sync members ↔ giao dịch đóng quỹ — cả sổ MỚI (trước đây khoản góp nhập lúc tạo sổ
+    // không thành GD thu, không cộng vào số dư cho tới khi sửa sổ lần nữa)
+    await this.syncMemberTransactions(saved.id, saved.members, isNew ? [] : (this.state._origMembers || []));
+    await window.QLT_Store.put('books', saved);
     await this.reload();
     $('#bookEditModal').classList.remove('open');
     $('#bookModal').classList.remove('open');
