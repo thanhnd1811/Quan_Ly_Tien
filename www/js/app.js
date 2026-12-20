@@ -1132,17 +1132,10 @@ const App = {
   },
 
   // Auto backup hằng tuần lên Drive — chạy khi mở app nếu cần
-  async autoWeeklyBackup() {
-    if (!window.QLT_Auth?.user || !window.QLT_Sync?.pushNow) return;
-    const lastAuto = parseInt(localStorage.getItem('qlt_last_auto_backup') || '0', 10);
-    const SEVEN_DAYS = 7 * 86400 * 1000;
-    if (Date.now() - lastAuto < SEVEN_DAYS) return;
-    try {
-      await window.QLT_Sync.pushNow();
-      localStorage.setItem('qlt_last_auto_backup', String(Date.now()));
-      QLT_UI.toast('☁️ Tự sao lưu lên Drive', { type: 'success', duration: 2200 });
-    } catch (e) { console.warn('Auto backup lỗi:', e); }
-  },
+  // (Trước đây: đẩy thẳng dữ liệu máy lên ghi đè Drive mà không kiểm tra → có thể
+  //  làm mất dữ liệu mới từ máy khác. Nay việc sao lưu định kỳ do _maybeAutoFullSync
+  //  đảm nhiệm bằng đồng bộ GỘP; hàm này giữ lại để tương thích, không làm gì thêm.)
+  async autoWeeklyBackup() {},
 
   // Schedule notification "Tổng kết hôm nay" 20h hằng ngày
   // ============ USER PROFILE (local, không cần đăng nhập Google) ============
@@ -2153,7 +2146,7 @@ const App = {
       await window.QLT_Store.initDefaults();
       // Khi đăng nhập, tự pull data từ Drive (nếu có)
       if (user) {
-        try { await window.QLT_Sync.pullNow(); } catch (e) { console.warn('Pull lỗi:', e); }
+        try { await window.QLT_Sync.syncNow(); } catch (e) { console.warn('Đồng bộ lỗi:', e); }
       }
       await this.reload();
     }
@@ -2288,12 +2281,12 @@ const App = {
           indicator.style.transform = '';
           haptic('medium');
           try {
+            // Sync (gộp) nếu đăng nhập, rồi mới reload để hiện dữ liệu mới nhất
+            if (window.QLT_Auth?.user) {
+              try { await window.QLT_Sync.syncNow(); } catch (e) { this._notifySyncError(e); }
+            }
             await this.reload();
             this.switchTab(this.state.currentTab);
-            // Sync nếu đăng nhập
-            if (window.QLT_Auth?.user) {
-              try { await window.QLT_Sync.smartSync(); } catch (_) {}
-            }
             haptic('success');
           } catch (_) {}
           setTimeout(() => {
@@ -8015,6 +8008,8 @@ const App = {
     $('#setSync').onclick = () => this.doSync();
     $('#setExport').onclick = () => this.doExport();
     $('#setImport').onclick = () => this.doImport();
+    const restoreBtn = $('#setRestoreLost');
+    if (restoreBtn) restoreBtn.onclick = () => this.openRestoreLost();
     const showOnb = $('#setShowOnboard');
     if (showOnb) showOnb.onclick = () => this.showOnboarding();
 
@@ -16579,10 +16574,10 @@ const App = {
   async doSync() {
     if (!window.QLT_Auth.user) { QLT_UI.toast('Đăng nhập trước', { type: 'error' }); return; }
     try {
-      await window.QLT_Sync.smartSync();
+      const r = await window.QLT_Sync.syncNow();
       await this.reload();
       this.switchTab(this.state.currentTab);
-      QLT_UI.toast('Đồng bộ thành công', { type: 'success' });
+      QLT_UI.toast(r && r.pulled > 0 ? `Đồng bộ thành công · nhận ${r.pulled} thay đổi từ Drive` : 'Đồng bộ thành công', { type: 'success' });
     } catch (e) {
       QLT_UI.alert('Đồng bộ lỗi: ' + e.message, { title: 'Lỗi đồng bộ' });
     }
@@ -16592,9 +16587,35 @@ const App = {
   autoSync() {
     if (!window.QLT_Auth.user) return;
     clearTimeout(this._syncTimer);
-    this._syncTimer = setTimeout(async () => {
-      try { await window.QLT_Sync.pushNow(); } catch (e) { console.warn('Auto-sync lỗi:', e); }
-    }, 3000);
+    this._syncTimer = setTimeout(() => this._runBackgroundSync(), 3000);
+  },
+
+  // Đồng bộ gộp chạy nền: nếu nhận thay đổi từ Drive thì nạp lại giao diện.
+  async _runBackgroundSync() {
+    if (!window.QLT_Auth?.user || !window.QLT_Sync?.syncNow) return null;
+    try {
+      const r = await window.QLT_Sync.syncNow();
+      this._syncErrorShown = false;
+      if (r && r.pulled > 0) {
+        await this.reload();
+        // Không vẽ lại khi đang mở form/modal để không mất nội dung đang nhập
+        if (!document.querySelector('.modal.open')) this.switchTab(this.state.currentTab);
+      }
+      return r;
+    } catch (e) {
+      this._notifySyncError(e);
+      return null;
+    }
+  },
+
+  // Báo 1 lần / phiên khi chưa đẩy được dữ liệu lên Drive (trước đây lỗi bị nuốt im lặng)
+  _notifySyncError(e) {
+    console.warn('Đồng bộ lỗi:', e);
+    if (this._syncErrorShown) return;
+    this._syncErrorShown = true;
+    try {
+      QLT_UI.toast('⚠️ Chưa đồng bộ được với Google Drive — dữ liệu vẫn an toàn trên máy, app sẽ thử lại sau', { type: 'error', duration: 4000 });
+    } catch (_) {}
   },
 
   // Ghi balance vào Capacitor Preferences (= Android SharedPreferences "CapacitorStorage").
@@ -16624,25 +16645,13 @@ const App = {
     const AUTO_INTERVAL_MS = 24 * 60 * 60 * 1000; // 24h
     if (Date.now() - last < AUTO_INTERVAL_MS) return;
 
-    try {
-      const beforeTxCount = (this.state.transactions || []).length;
-      await window.QLT_Sync.smartSync();
-      localStorage.setItem('qlt_last_full_sync', String(Date.now()));
-      // Reload state vì smartSync có thể pull về data mới
-      await this.reload();
-      const afterTxCount = (this.state.transactions || []).length;
-      const delta = afterTxCount - beforeTxCount;
-      // Silent nếu không pull về gì mới (chỉ push) — không spam toast
-      if (delta > 0) {
-        QLT_UI.toast(`☁️ Auto-backup Drive: pull về ${delta} GD mới`, { duration: 2500 });
-      } else {
-        QLT_UI.toast('☁️ Đã backup Drive (24h)', { duration: 2000 });
-      }
-      // Re-render tab hiện tại
-      if (this.state.currentTab === 'home') this.renderHome();
-    } catch (e) {
-      console.warn('[AutoBackup] Lỗi:', e);
-      // Không toast lỗi — user có thể đang offline, không spam
+    const r = await this._runBackgroundSync();
+    if (!r) return; // lỗi đã được báo trong _runBackgroundSync
+    localStorage.setItem('qlt_last_full_sync', String(Date.now()));
+    if (r.pulled > 0) {
+      QLT_UI.toast(`☁️ Đồng bộ Drive: nhận ${r.pulled} thay đổi`, { duration: 2500 });
+    } else if (r.uploaded) {
+      QLT_UI.toast('☁️ Đã sao lưu Drive', { duration: 2000 });
     }
   },
 
@@ -16696,8 +16705,11 @@ const App = {
       try {
         const text = await file.text();
         const data = JSON.parse(text);
-        if (!await QLT_UI.confirm('Ghi đè toàn bộ dữ liệu hiện tại?', { okLabel: 'Ghi đè', danger: true })) return;
-        await window.QLT_Store.importAll(data, 'replace');
+        if (!await QLT_UI.confirm('Ghi đè toàn bộ dữ liệu hiện tại? (App sẽ chụp lại dữ liệu hiện tại trước, có thể khôi phục trong "Khôi phục dữ liệu bị mất".)', { okLabel: 'Ghi đè', danger: true })) return;
+        await window.QLT_Store.saveSnapshot('Trước khi nhập file JSON');
+        // restoreAll: dữ liệu từ file "thắng" khi đồng bộ, bản ghi không có trong file bị xoá ở cả Drive
+        await window.QLT_Store.restoreAll(data, { authoritative: true });
+        this.autoSync();
         await this.reload();
         this.switchTab(this.state.currentTab);
         QLT_UI.toast('Nhập dữ liệu thành công', { type: 'success' });
@@ -16706,6 +16718,163 @@ const App = {
       }
     };
     input.click();
+  },
+
+  // ====== KHÔI PHỤC DỮ LIỆU BỊ MẤT ======
+  // So 1 bản cũ (bản chụp trên máy hoặc bản cũ trên Google Drive) với dữ liệu hiện tại,
+  // liệt kê các mục có trong bản cũ nhưng không còn trên máy → người dùng chọn mục cần lấy lại.
+  async openRestoreLost() {
+    const esc = s => this.escapeHtml(s == null ? '' : String(s));
+    const S = window.QLT_Store;
+
+    // 1) Thu thập nguồn
+    const sources = [];
+    try {
+      for (const sn of await S.listSnapshots()) {
+        sources.push({ kind: 'snap', id: sn.id, time: sn.createdAt, label: '📱 Bản chụp trên máy' + (sn.reason ? ' · ' + sn.reason : '') });
+      }
+    } catch (e) { console.warn('listSnapshots lỗi:', e); }
+    let driveErr = null;
+    if (window.QLT_Auth?.user) {
+      QLT_UI.toast('Đang tải danh sách bản sao lưu trên Drive…', { duration: 1500 });
+      try {
+        for (const rv of await window.QLT_Sync.listRevisions()) {
+          sources.push({
+            kind: 'drive', id: rv.id, time: new Date(rv.modifiedTime).getTime(),
+            label: '☁️ Google Drive' + (rv.keepForever ? ' · 📌 bản lưu ngày' : '') + ' · ' + Math.max(1, Math.round(rv.size / 1024)) + ' KB'
+          });
+        }
+      } catch (e) { driveErr = e; console.warn('listRevisions lỗi:', e); }
+    }
+    sources.sort((a, b) => b.time - a.time);
+    if (!sources.length) {
+      await QLT_UI.alert(
+        (window.QLT_Auth?.user ? '' : 'Bạn chưa đăng nhập Google nên không xem được bản sao lưu trên Drive.\n\n') +
+        (driveErr ? 'Không đọc được bản cũ trên Drive: ' + driveErr.message + '\n\n' : '') +
+        'Chưa có bản sao lưu nào để khôi phục.', { title: 'Khôi phục dữ liệu' });
+      return;
+    }
+
+    // 2) Chọn nguồn
+    const srcHtml = `
+      <div style="margin-bottom:8px">Chọn bản sao lưu <strong>trước thời điểm bị mất dữ liệu</strong>. App chỉ <strong>thêm lại</strong> các mục bị thiếu, không xoá hay sửa dữ liệu hiện tại.</div>
+      ${driveErr ? `<div style="color:var(--danger,#c0392b);font-size:12px;margin-bottom:6px">Không đọc được bản cũ trên Drive: ${esc(driveErr.message)}</div>` : ''}
+      <div style="max-height:50vh;overflow:auto;border:1px solid var(--border);border-radius:10px">
+        ${sources.map((src, i) => `
+          <label style="display:flex;gap:10px;align-items:flex-start;padding:10px 12px;border-bottom:1px solid var(--border);cursor:pointer">
+            <input type="radio" name="qltRestoreSrc" value="${i}" ${i === 0 ? 'checked' : ''} style="margin-top:3px">
+            <span><strong style="color:var(--text)">${esc(new Date(src.time).toLocaleString('vi-VN'))}</strong><br><span style="font-size:12px">${esc(src.label)}</span></span>
+          </label>`).join('')}
+      </div>`;
+    const ok1 = await QLT_UI.open({
+      title: 'Khôi phục dữ liệu bị mất', html: true, message: srcHtml,
+      buttons: [{ label: 'Huỷ', value: false }, { label: 'Xem mục bị thiếu', variant: 'primary', value: true }]
+    });
+    if (!ok1) return;
+    const picked = document.querySelector('#qltDialogMsg input[name="qltRestoreSrc"]:checked');
+    const src = sources[Number(picked?.value || 0)];
+
+    // 3) Tải bản cũ
+    let backup;
+    try {
+      QLT_UI.toast('Đang tải bản sao lưu…', { duration: 1500 });
+      backup = src.kind === 'snap' ? await S.getSnapshot(src.id) : await window.QLT_Sync.downloadRevision(src.id);
+    } catch (e) {
+      await QLT_UI.alert('Không tải được bản sao lưu: ' + e.message, { title: 'Lỗi' });
+      return;
+    }
+    if (!backup) { await QLT_UI.alert('Bản sao lưu trống.', { title: 'Lỗi' }); return; }
+
+    // 4) Tìm mục bị thiếu
+    const current = await S.exportAll();
+    const tomb = S.tombstonesOf(current);
+    const ORDER = [
+      ['loans', '🤝 Cho vay / Nợ'], ['transactions', '💸 Giao dịch'], ['accounts', '👛 Ví'],
+      ['goals', '🎯 Mục tiêu'], ['budgets', '📊 Ngân sách'], ['recurringRules', '🔁 Định kỳ'],
+      ['reminders', '⏰ Nhắc nhở'], ['categories', '🏷️ Danh mục'], ['books', '📒 Sổ'],
+      ['fuelLogs', '⛽ Đổ xăng'], ['maintenanceLogs', '🔧 Bảo dưỡng']
+    ];
+    const catName = id => (backup.categories || []).concat(current.categories || []).find(c => c.id === id)?.name || '';
+    const accName = id => (backup.accounts || []).concat(current.accounts || []).find(a => a.id === id)?.name || '';
+    const describe = (s, r) => {
+      if (s === 'transactions') {
+        const sign = r.type === 'income' ? '+' : r.type === 'expense' ? '−' : '⇄';
+        return `${this.formatDate(r.date)} · ${sign}${fmt(r.amount)} đ · ${r.note || catName(r.categoryId) || ''}${accName(r.accountId) ? ' · ' + accName(r.accountId) : ''}`;
+      }
+      if (s === 'loans') {
+        return `${r.type === 'lend' ? 'Cho vay' : 'Đi vay'}: ${r.counterparty || 'Không tên'} · ${fmt(r.principal)} đ · ${this.formatDate(r.date)} · ${r.status === 'closed' ? 'đã đóng' : 'đang mở'}`;
+      }
+      if (s === 'accounts') return `${r.name || 'Ví'} · số dư ${fmt(r.balance)} đ`;
+      return r.name || r.title || r.note || r.id;
+    };
+    const missing = [];
+    for (const [s, label] of ORDER) {
+      const have = new Set((current[s] || []).map(r => r.id));
+      for (const r of (backup[s] || [])) {
+        if (!r || r.id == null || have.has(r.id)) continue;
+        missing.push({ s, label, r, deleted: !!tomb[s]?.[r.id] });
+      }
+    }
+    if (!missing.length) {
+      await QLT_UI.alert('Bản sao lưu này không có mục nào bị thiếu so với dữ liệu hiện tại. Thử chọn một bản cũ hơn.', { title: 'Không có gì để khôi phục' });
+      return;
+    }
+
+    // 5) Cho chọn mục
+    let idx = 0;
+    const groups = ORDER.map(([s, label]) => {
+      const items = missing.filter(m => m.s === s);
+      if (!items.length) return '';
+      return `<div style="font-weight:600;color:var(--text);margin:10px 0 4px">${label} (${items.length})</div>` +
+        items.map(m => {
+          m.idx = idx++;
+          return `<label style="display:flex;gap:8px;align-items:flex-start;padding:6px 0;font-size:13px;cursor:pointer">
+            <input type="checkbox" class="qltRestoreItem" value="${m.idx}" ${m.deleted ? '' : 'checked'} style="margin-top:3px">
+            <span>${esc(describe(m.s, m.r))}${m.deleted ? ' <em style="color:var(--text3)">(bạn đã tự xoá)</em>' : ''}</span>
+          </label>`;
+        }).join('');
+    }).join('');
+    const pickHtml = `
+      <div style="font-size:12px;margin-bottom:6px">Bản sao lưu lúc <strong>${esc(new Date(src.time).toLocaleString('vi-VN'))}</strong> có ${missing.length} mục không còn trên máy. Tick các mục muốn lấy lại:</div>
+      <div style="max-height:45vh;overflow:auto;border:1px solid var(--border);border-radius:10px;padding:0 12px 8px">${groups}</div>
+      <label style="display:flex;gap:8px;align-items:flex-start;margin-top:10px;font-size:13px;cursor:pointer">
+        <input type="checkbox" id="qltRestoreBalance" checked style="margin-top:3px">
+        <span>Cập nhật số dư ví theo các giao dịch được lấy lại <span style="color:var(--text3)">(bỏ tick nếu bạn đã tự chỉnh số dư sau khi mất dữ liệu)</span></span>
+      </label>`;
+    const ok2 = await QLT_UI.open({
+      title: 'Chọn mục cần lấy lại', html: true, message: pickHtml,
+      buttons: [{ label: 'Huỷ', value: false }, { label: 'Khôi phục', variant: 'primary', value: true }]
+    });
+    if (!ok2) return;
+    const chosenIdx = new Set($$('#qltDialogMsg .qltRestoreItem').filter(el => el.checked).map(el => Number(el.value)));
+    const fixBalance = !!$('#qltRestoreBalance')?.checked;
+    const chosen = missing.filter(m => chosenIdx.has(m.idx));
+    if (!chosen.length) { QLT_UI.toast('Chưa chọn mục nào'); return; }
+
+    // 6) Ghi lại — chụp dữ liệu hiện tại trước để có thể hoàn tác
+    try {
+      await S.saveSnapshot('Trước khi khôi phục dữ liệu');
+      const restoredAcc = new Set(chosen.filter(m => m.s === 'accounts').map(m => m.r.id));
+      // Ví trước, rồi tới các mục khác (để giao dịch tìm thấy ví)
+      chosen.sort((a, b) => (a.s === 'accounts' ? 0 : 1) - (b.s === 'accounts' ? 0 : 1));
+      for (const m of chosen) {
+        const copy = JSON.parse(JSON.stringify(m.r));
+        await S.put(m.s, copy); // đóng dấu thời gian mới → đồng bộ sẽ đưa lên Drive
+        if (fixBalance && m.s === 'transactions') {
+          // Ví được khôi phục từ bản cũ đã có số dư tính sẵn giao dịch này → không cộng lại
+          const t = { ...copy };
+          if (restoredAcc.has(t.accountId)) t.accountId = null;
+          if (restoredAcc.has(t.toAccountId)) t.toAccountId = null;
+          if (t.accountId || t.toAccountId) await this.applyBalanceDelta(t, +1);
+        }
+      }
+    } catch (e) {
+      await QLT_UI.alert('Khôi phục lỗi giữa chừng: ' + e.message + '\n\nDữ liệu trước khi khôi phục đã được chụp lại, có thể chọn lại trong "Khôi phục dữ liệu bị mất".', { title: 'Lỗi' });
+    }
+    await this.reload();
+    this.switchTab(this.state.currentTab);
+    this.autoSync();
+    QLT_UI.toast(`✅ Đã khôi phục ${chosen.length} mục`, { type: 'success' });
   },
 
   // ====== TX FILTER NÂNG CAO ======
