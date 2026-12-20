@@ -125,7 +125,10 @@ public class NotificationReaderService extends NotificationListenerService {
                                  || body.matches("(?s).*\\b\\d+[,.]?\\d{0,3}\\s*VND\\b.*");
             if (!isKnownBankPkg && !hasBankFormat) return; // skip non-bank notif
 
-            saveNotification(pkg, title, body, sbn.getPostTime(), sbn.getKey());
+            // Khoá chống trùng = key + thời điểm + nội dung. Trước đây chỉ dùng sbn.getKey():
+            // nhiều app NH dùng lại cùng 1 id thông báo cho mọi GD → từ GD thứ 2 bị bỏ qua.
+            String dedupeKey = sbn.getKey() + "|" + sbn.getPostTime() + "|" + body.hashCode();
+            saveNotification(pkg, title, body, sbn.getPostTime(), dedupeKey);
         } catch (Exception e) {
             // Service phải resilient — không throw để khỏi bị Android tắt
         }
@@ -135,8 +138,12 @@ public class NotificationReaderService extends NotificationListenerService {
      * Lưu notification vào SharedPreferences (JSON array).
      * Trim list nếu vượt MAX_CACHED.
      */
-    private synchronized void saveNotification(String pkg, String title,
-                                                String body, long postTime, String key) {
+    /** Khoá chung cho mọi chỗ đọc-sửa-ghi cache thông báo (Service + Plugin cùng process). */
+    public static final Object CACHE_LOCK = new Object();
+
+    private void saveNotification(String pkg, String title,
+                                  String body, long postTime, String key) {
+        synchronized (CACHE_LOCK) {
         try {
             SharedPreferences prefs = getApplicationContext()
                 .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
@@ -178,6 +185,7 @@ public class NotificationReaderService extends NotificationListenerService {
             postSummaryNotification(unprocessedCount);
         } catch (Exception e) {
             // Silent fail
+        }
         }
     }
 

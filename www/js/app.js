@@ -167,10 +167,21 @@ const QLT_UI = (() => {
 })();
 window.QLT_UI = QLT_UI;
 const fmt = n => (n || 0).toLocaleString('vi-VN');
-const today = () => new Date().toISOString().slice(0, 10);
 // Local date YYYY-MM-DD (KHÔNG UTC) — dùng trong renderHome/insight cards/export
 // để tránh bug VN timezone (xem ai-chat.js commit 182910b).
 const ymdLocal = (d = new Date()) => d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+// Ngày hôm nay theo GIỜ MÁY (VN), không phải UTC — trước đây dùng toISOString nên
+// giao dịch ghi trước 7h sáng bị lưu sang ngày hôm trước.
+const today = () => ymdLocal(new Date());
+// Cộng n tháng, giữ ngày nhưng chặn ở ngày cuối tháng (31/01 + 1 tháng = 28/02, không tràn sang 03/03)
+const addMonthsClamped = (date, n) => {
+  const d = new Date(date);
+  const day = d.getDate();
+  const t = new Date(d.getFullYear(), d.getMonth() + n, 1, d.getHours(), d.getMinutes(), d.getSeconds());
+  const last = new Date(t.getFullYear(), t.getMonth() + 1, 0).getDate();
+  t.setDate(Math.min(day, last));
+  return t;
+};
 
 // Haptic feedback — wrapper navigator.vibrate với các pattern chuẩn
 // User có thể tắt qua localStorage 'qlt_haptic_off' = '1'
@@ -927,9 +938,18 @@ const App = {
     this.renderTransactions();
   },
   async _bulkDelete() {
-    const ids = Array.from(this.state.bulkSelected);
-    if (ids.length === 0) { QLT_UI.toast('Chưa chọn giao dịch nào', { type: 'error' }); return; }
-    if (!await QLT_UI.confirm(`Xoá ${ids.length} giao dịch đã chọn? Hành động này áp dụng applyBalanceDelta cho từng cái.`, { okLabel: 'Xoá', danger: true })) return;
+    const allIds = Array.from(this.state.bulkSelected);
+    if (allIds.length === 0) { QLT_UI.toast('Chưa chọn giao dịch nào', { type: 'error' }); return; }
+    // GD sinh từ Khoản vay / Đổ xăng / Bảo dưỡng phải xoá từ mục gốc, nếu không khoản vay
+    // vẫn đếm lần trả đó (số còn nợ sai, có thể vẫn "đã đóng").
+    const isLinked = id => { const t = this.state.transactions.find(x => x.id === id); return t && (t._loanId || t._fuelLogId || t._maintLogId); };
+    const ids = allIds.filter(id => !isLinked(id));
+    const skipped = allIds.length - ids.length;
+    if (ids.length === 0) {
+      QLT_UI.alert('Các giao dịch đã chọn đều gắn với Khoản vay / Đổ xăng / Bảo dưỡng. Hãy xoá từ mục gốc để số liệu khớp.', { title: 'Không xoá được' });
+      return;
+    }
+    if (!await QLT_UI.confirm(`Xoá ${ids.length} giao dịch đã chọn?` + (skipped ? ` (Bỏ qua ${skipped} GD gắn với Khoản vay/Xăng/Bảo dưỡng — xoá từ mục gốc.)` : ''), { okLabel: 'Xoá', danger: true })) return;
     const snapshots = [];
     for (const id of ids) {
       const t = this.state.transactions.find(x => x.id === id);
@@ -937,6 +957,7 @@ const App = {
       snapshots.push(JSON.parse(JSON.stringify(t)));
       await this.applyBalanceDelta(t, -1);
       await window.QLT_Store.del('transactions', id);
+      await this._unlinkGoalContribsForTx(id);
     }
     this._exitBulkMode();
     await this.reload();
@@ -1122,8 +1143,8 @@ const App = {
     let streak = 0;
     const d = new Date();
     // Cho phép ngày HÔM NAY chưa có giao dịch (streak vẫn tính từ hôm qua trở về)
-    if (!dates.has(d.toISOString().slice(0, 10))) d.setDate(d.getDate() - 1);
-    while (dates.has(d.toISOString().slice(0, 10))) {
+    if (!dates.has(ymdLocal(d))) d.setDate(d.getDate() - 1);
+    while (dates.has(ymdLocal(d))) {
       streak++;
       d.setDate(d.getDate() - 1);
       if (streak > 365) break;
@@ -1488,8 +1509,8 @@ const App = {
     startThisWeek.setHours(0, 0, 0, 0);
     const endThisWeek = new Date(startThisWeek);
     endThisWeek.setDate(endThisWeek.getDate() + 6);
-    const startStr = startThisWeek.toISOString().slice(0, 10);
-    const endStr = endThisWeek.toISOString().slice(0, 10);
+    const startStr = ymdLocal(startThisWeek);
+    const endStr = ymdLocal(endThisWeek);
 
     const thisWeekExp = txs.filter(t =>
       this.isRealExpense(t) && t.date >= startStr && t.date <= endStr
@@ -1504,8 +1525,8 @@ const App = {
       wStart.setDate(wStart.getDate() - 7 * w);
       const wEnd = new Date(wStart);
       wEnd.setDate(wEnd.getDate() + 6);
-      const wsS = wStart.toISOString().slice(0, 10);
-      const weS = wEnd.toISOString().slice(0, 10);
+      const wsS = ymdLocal(wStart);
+      const weS = ymdLocal(wEnd);
       const wTotal = txs.filter(t =>
         this.isRealExpense(t) && t.date >= wsS && t.date <= weS
       ).reduce((s, t) => s + t.amount, 0);
@@ -2580,7 +2601,7 @@ const App = {
           // Mặc định lần đầu: tháng này → hôm nay
           if (!this.state.chartFrom || !this.state.chartTo) {
             const now = new Date();
-            this.state.chartFrom = now.toISOString().slice(0, 7) + '-01';
+            this.state.chartFrom = ymdLocal(now).slice(0, 7) + '-01';
             this.state.chartTo = today();
           }
           $('#chartFrom').value = this.state.chartFrom;
@@ -3646,6 +3667,22 @@ const App = {
   //  - Tìm goal active có linkedAccountId = account đích
   //  - Nhiều goal match → skip (ambiguous, user manual hơn an toàn)
   //  - Tránh duplicate: check existing contribution.txId
+  // Khi 1 giao dịch bị xoá → bỏ các khoản góp mục tiêu trỏ tới nó (tránh mục tiêu đếm tiền "ma")
+  async _unlinkGoalContribsForTx(txId) {
+    if (!txId) return;
+    for (const g of (this.state.goals || [])) {
+      const before = (g.contributions || []).length;
+      if (!before) continue;
+      const kept = g.contributions.filter(c => c.txId !== txId);
+      if (kept.length === before) continue;
+      const fresh = await window.QLT_Store.get('goals', g.id);
+      if (!fresh) continue;
+      fresh.contributions = (fresh.contributions || []).filter(c => c.txId !== txId);
+      if (fresh.status === 'achieved' && this.goalContributed(fresh) < (fresh.targetAmount || 0)) fresh.status = 'active';
+      await window.QLT_Store.put('goals', fresh);
+    }
+  },
+
   async _maybeLinkTxToGoal(tx) {
     if (!tx || !tx.id) return;
     if (tx.type !== 'transfer' && tx.type !== 'income') return;
@@ -4649,9 +4686,9 @@ const App = {
     if (period === 'day') { from = today(); to = today(); }
     else if (period === 'week') {
       const d = new Date(); d.setDate(d.getDate() - 6);
-      from = d.toISOString().slice(0, 10); to = today();
+      from = ymdLocal(d); to = today();
     } else if (period === 'month') {
-      from = now.toISOString().slice(0, 7) + '-01';
+      from = ymdLocal(now).slice(0, 7) + '-01';
       to = today();
     } else if (period === 'custom') {
       from = this.state.chartFrom || today();
@@ -5235,8 +5272,8 @@ const App = {
     const days = Math.floor((toD - fromD) / 86400000) + 1;
     const prevToD = new Date(fromD); prevToD.setDate(fromD.getDate() - 1);
     const prevFromD = new Date(prevToD); prevFromD.setDate(prevToD.getDate() - days + 1);
-    const prevFrom = prevFromD.toISOString().slice(0, 10);
-    const prevTo = prevToD.toISOString().slice(0, 10);
+    const prevFrom = ymdLocal(prevFromD);
+    const prevTo = ymdLocal(prevToD);
     const prevByCat = {};
     for (const t of this.state.transactions) {
       if (t.type !== type) continue;
@@ -5456,7 +5493,7 @@ const App = {
   // Tất cả "previous" được CẮT ĐÚNG đến cùng số ngày đã trôi để so sánh CÔNG BẰNG.
   _flucRanges(period, asOf) {
     const now = asOf ? new Date(asOf + 'T00:00:00') : new Date(today() + 'T00:00:00');
-    const fmtDt = d => d.toISOString().slice(0, 10);
+    const fmtDt = d => ymdLocal(d);
     const cloneAdd = (d, days) => { const x = new Date(d); x.setDate(x.getDate() + days); return x; };
 
     let curStart, curEnd, prevStart, prevEnd, label;
@@ -5533,8 +5570,8 @@ const App = {
         const ws = new Date(thisMonStart); ws.setDate(thisMonStart.getDate() - i * 7);
         const we = new Date(ws); we.setDate(ws.getDate() + 6);
         const isCur = i === 0;
-        const startStr = ws.toISOString().slice(0, 10);
-        const endStr = (isCur ? now : we).toISOString().slice(0, 10);
+        const startStr = ymdLocal(ws);
+        const endStr = ymdLocal((isCur ? now : we));
         const label = isCur ? 'Tuần này' : `${ws.getDate()}/${ws.getMonth() + 1}`;
         out.push({ label, fromStr: startStr, toStr: endStr, isCurrent: isCur, anchor: ws });
       }
@@ -5543,9 +5580,9 @@ const App = {
       for (let i = 5; i >= 0; i--) {
         const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
         const isCur = i === 0;
-        const fromStr = d.toISOString().slice(0, 10);
+        const fromStr = ymdLocal(d);
         const lastDay = new Date(d.getFullYear(), d.getMonth() + 1, 0);
-        const toStr = (isCur ? now : lastDay).toISOString().slice(0, 10);
+        const toStr = ymdLocal((isCur ? now : lastDay));
         const label = isCur ? 'Tháng này' : `T${d.getMonth() + 1}`;
         out.push({ label, fromStr, toStr, isCurrent: isCur, anchor: d });
       }
@@ -5555,7 +5592,7 @@ const App = {
         const y = now.getFullYear() - i;
         const isCur = i === 0;
         const fromStr = `${y}-01-01`;
-        const toStr = (isCur ? now : new Date(y, 11, 31)).toISOString().slice(0, 10);
+        const toStr = ymdLocal((isCur ? now : new Date(y, 11, 31)));
         const label = isCur ? 'Năm nay' : `${y}`;
         out.push({ label, fromStr, toStr, isCurrent: isCur, anchor: new Date(y, 0, 1) });
       }
@@ -5572,14 +5609,14 @@ const App = {
       // Cắt theo số ngày đã trôi của entry
       const elapsedDays = (new Date(entry.toStr) - new Date(entry.fromStr)) / 86400000;
       const cutEnd = new Date(ws); cutEnd.setDate(ws.getDate() + Math.round(elapsedDays));
-      return { fromStr: ws.toISOString().slice(0, 10), toStr: cutEnd.toISOString().slice(0, 10) };
+      return { fromStr: ymdLocal(ws), toStr: ymdLocal(cutEnd) };
     } else if (period === 'month') {
       const prevMonth = new Date(a.getFullYear(), a.getMonth() - 1, 1);
       const elapsedDays = (new Date(entry.toStr) - new Date(entry.fromStr)) / 86400000;
       const maxDay = new Date(a.getFullYear(), a.getMonth(), 0).getDate();
       const cutDay = Math.min(maxDay, Math.round(elapsedDays) + 1);
       const cutEnd = new Date(prevMonth.getFullYear(), prevMonth.getMonth(), cutDay);
-      return { fromStr: prevMonth.toISOString().slice(0, 10), toStr: cutEnd.toISOString().slice(0, 10) };
+      return { fromStr: ymdLocal(prevMonth), toStr: ymdLocal(cutEnd) };
     } else {
       // year
       const prevY = a.getFullYear() - 1;
@@ -5588,7 +5625,7 @@ const App = {
       const elapsedDays = elapsedMs / 86400000;
       const cutEnd = new Date(prevY, 0, 1);
       cutEnd.setDate(cutEnd.getDate() + Math.round(elapsedDays));
-      return { fromStr: fromD.toISOString().slice(0, 10), toStr: cutEnd.toISOString().slice(0, 10) };
+      return { fromStr: ymdLocal(fromD), toStr: ymdLocal(cutEnd) };
     }
   },
 
@@ -5995,7 +6032,7 @@ const App = {
       // 7 ngày gần nhất
       for (let i = 6; i >= 0; i--) {
         const d = new Date(now); d.setDate(d.getDate() - i);
-        const key = d.toISOString().slice(0, 10);
+        const key = ymdLocal(d);
         const inc = this.state.transactions.filter(t => isInc(t) && t.date === key).reduce((s, t) => s + t.amount, 0);
         const exp = this.state.transactions.filter(t => isExp(t) && t.date === key).reduce((s, t) => s + t.amount, 0);
         out.push({ label: `${d.getDate()}/${d.getMonth() + 1}`, income: inc, expense: exp });
@@ -6006,8 +6043,8 @@ const App = {
         const d = new Date(now); d.setDate(d.getDate() - i * 7);
         const start = new Date(d); start.setDate(d.getDate() - d.getDay());
         const end = new Date(start); end.setDate(start.getDate() + 6);
-        const fromS = start.toISOString().slice(0, 10);
-        const toS = end.toISOString().slice(0, 10);
+        const fromS = ymdLocal(start);
+        const toS = ymdLocal(end);
         const inc = this.state.transactions.filter(t => isInc(t) && t.date >= fromS && t.date <= toS).reduce((s, t) => s + t.amount, 0);
         const exp = this.state.transactions.filter(t => isExp(t) && t.date >= fromS && t.date <= toS).reduce((s, t) => s + t.amount, 0);
         out.push({ label: `T${start.getDate()}/${start.getMonth() + 1}`, income: inc, expense: exp });
@@ -6016,7 +6053,7 @@ const App = {
       // 12 tháng gần nhất
       for (let i = 11; i >= 0; i--) {
         const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
-        const ym = d.toISOString().slice(0, 7);
+        const ym = ymdLocal(d).slice(0, 7);
         const inc = this.state.transactions.filter(t => isInc(t) && t.date.startsWith(ym)).reduce((s, t) => s + t.amount, 0);
         const exp = this.state.transactions.filter(t => isExp(t) && t.date.startsWith(ym)).reduce((s, t) => s + t.amount, 0);
         out.push({ label: `T${d.getMonth() + 1}`, income: inc, expense: exp });
@@ -6039,7 +6076,7 @@ const App = {
       if (days <= 31) {
         for (let i = 0; i < days; i++) {
           const d = new Date(fromD); d.setDate(fromD.getDate() + i);
-          const key = d.toISOString().slice(0, 10);
+          const key = ymdLocal(d);
           const inc = this.state.transactions.filter(t => isInc(t) && t.date === key).reduce((s, t) => s + t.amount, 0);
           const exp = this.state.transactions.filter(t => isExp(t) && t.date === key).reduce((s, t) => s + t.amount, 0);
           out.push({ label: `${d.getDate()}/${d.getMonth() + 1}`, income: inc, expense: exp });
@@ -6048,8 +6085,8 @@ const App = {
         const start = new Date(fromD); start.setDate(fromD.getDate() - fromD.getDay());
         for (let s = new Date(start); s <= toD; s.setDate(s.getDate() + 7)) {
           const wEnd = new Date(s); wEnd.setDate(s.getDate() + 6);
-          const fromW = s.toISOString().slice(0, 10);
-          const toW = wEnd.toISOString().slice(0, 10);
+          const fromW = ymdLocal(s);
+          const toW = ymdLocal(wEnd);
           const inc = this.state.transactions.filter(t => isInc(t) && t.date >= fromW && t.date <= toW && t.date >= fromS && t.date <= toS).reduce((sum, t) => sum + t.amount, 0);
           const exp = this.state.transactions.filter(t => isExp(t) && t.date >= fromW && t.date <= toW && t.date >= fromS && t.date <= toS).reduce((sum, t) => sum + t.amount, 0);
           out.push({ label: `T${s.getDate()}/${s.getMonth() + 1}`, income: inc, expense: exp });
@@ -6057,7 +6094,7 @@ const App = {
       } else {
         const m = new Date(fromD.getFullYear(), fromD.getMonth(), 1);
         while (m <= toD) {
-          const ym = m.toISOString().slice(0, 7);
+          const ym = ymdLocal(m).slice(0, 7);
           const inc = this.state.transactions.filter(t => isInc(t) && t.date.startsWith(ym) && t.date >= fromS && t.date <= toS).reduce((sum, t) => sum + t.amount, 0);
           const exp = this.state.transactions.filter(t => isExp(t) && t.date.startsWith(ym) && t.date >= fromS && t.date <= toS).reduce((sum, t) => sum + t.amount, 0);
           out.push({ label: `${m.getMonth() + 1}/${(m.getFullYear() + '').slice(2)}`, income: inc, expense: exp });
@@ -6125,7 +6162,7 @@ const App = {
   },
 
   renderBudgets() {
-    const ym = new Date().toISOString().slice(0, 7);
+    const ym = ymdLocal(new Date()).slice(0, 7);
     $('#budgetMonth').textContent = `Tháng ${ym.slice(5)}/${ym.slice(0, 4)}`;
 
     const budgets = this.state.budgets.slice().sort((a, b) => {
@@ -6250,12 +6287,12 @@ const App = {
     const insights = [];
 
     const now = new Date();
-    const ym = now.toISOString().slice(0, 7);
+    const ym = ymdLocal(now).slice(0, 7);
     const dayOfMonth = now.getDate();
     const totalDays = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate();
 
-    const prev = new Date(now); prev.setMonth(prev.getMonth() - 1);
-    const prevYm = prev.toISOString().slice(0, 7);
+    const prev = new Date(now.getFullYear(), now.getMonth() - 1, 1);
+    const prevYm = ymdLocal(prev).slice(0, 7);
     const prevSameDay = Math.min(dayOfMonth, new Date(prev.getFullYear(), prev.getMonth() + 1, 0).getDate());
 
     const txs = this.state.transactions;
@@ -6386,7 +6423,7 @@ const App = {
     const wrap = $('#homeForecast');
     if (!wrap) return;
     const now = new Date();
-    const ym = now.toISOString().slice(0, 7);
+    const ym = ymdLocal(now).slice(0, 7);
     const dayOfMonth = now.getDate();
     const totalDays = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate();
     const remainDays = totalDays - dayOfMonth;
@@ -6409,7 +6446,7 @@ const App = {
     const last3Months = [];
     for (let i = 1; i <= 3; i++) {
       const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
-      const m = d.toISOString().slice(0, 7);
+      const m = ymdLocal(d).slice(0, 7);
       const sum = this.state.transactions
         .filter(t => this.isRealExpense(t) && t.date.startsWith(m))
         .reduce((s, t) => s + t.amount, 0);
@@ -6564,7 +6601,7 @@ const App = {
     const wrap = $('#homeBudgetWidget');
     if (!wrap) return;
     if (!this.state.budgets.length) { wrap.style.display = 'none'; return; }
-    const ym = new Date().toISOString().slice(0, 7);
+    const ym = ymdLocal(new Date()).slice(0, 7);
     // Top 3 danh mục có % cao nhất
     const top = this.state.budgets
       .map(b => ({ b, st: this.budgetStatus(b, ym) }))
@@ -6607,7 +6644,7 @@ const App = {
     // Duyệt 6 tháng (T-5 → tháng này) — current riêng
     for (let i = 5; i >= 0; i--) {
       const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
-      const ym = d.toISOString().slice(0, 7);
+      const ym = ymdLocal(d).slice(0, 7);
       const monthSpent = txs.filter(t => t.type === 'expense' && t.categoryId === catId && t.date.startsWith(ym))
         .reduce((s, t) => s + t.amount, 0);
       const label = i === 0 ? `${d.getMonth() + 1}` : (d.getMonth() === 0 ? `1/${d.getFullYear()}` : `${d.getMonth() + 1}`);
@@ -6959,7 +6996,7 @@ const App = {
     const monthsNeeded = Math.ceil(remaining / monthly);
     const d = new Date();
     d.setMonth(d.getMonth() + monthsNeeded);
-    return d.toISOString().slice(0, 10);
+    return ymdLocal(d);
   },
 
   // Trạng thái tổng thể
@@ -6980,7 +7017,7 @@ const App = {
 
   // Trạng thái tháng hiện tại
   goalMonthStatus(g) {
-    const ym = new Date().toISOString().slice(0, 7);
+    const ym = ymdLocal(new Date()).slice(0, 7);
     const contributedThisMonth = this.goalContributedInMonth(g, ym);
     const target = this.goalMonthlyTarget(g);
     if (target === 0) return { kind: 'achieved', label: '✅ Đã đạt mục tiêu', remain: 0, contributed: contributedThisMonth, target: 0 };
@@ -7025,7 +7062,7 @@ const App = {
     });
 
     // Tổng cam kết / đã đóng tháng này
-    const ym = new Date().toISOString().slice(0, 7);
+    const ym = ymdLocal(new Date()).slice(0, 7);
     const totalCommit = goals.reduce((s, g) => s + this.goalMonthlyTarget(g), 0);
     const totalDone = goals.reduce((s, g) => s + this.goalContributedInMonth(g, ym), 0);
     const pct = totalCommit > 0 ? Math.min(100, Math.round(totalDone / totalCommit * 100)) : 0;
@@ -7171,7 +7208,7 @@ const App = {
         name: '',
         targetAmount: 0,
         startDate: startStr,
-        targetDate: dl.toISOString().slice(0, 10),
+        targetDate: ymdLocal(dl),
         plannedMonths: 12,
         reminderDay: 5,
         catchUpStrategy: 'spread',
@@ -7277,7 +7314,7 @@ const App = {
     this.state.editingGoal = g;
 
     const monthStatus = this.goalMonthStatus(g);
-    const ym = new Date().toISOString().slice(0, 7);
+    const ym = ymdLocal(new Date()).slice(0, 7);
     const contributedThisMonth = this.goalContributedInMonth(g, ym);
 
     $('#contribTitle').textContent = `+ Đóng góp: ${g.name}`;
@@ -7435,9 +7472,12 @@ const App = {
     if (!g?.id) return;
     const c = (g.contributions || []).find(x => x.id === contribId);
     if (!c) return;
-    if (!await QLT_UI.confirm('Xoá đóng góp này?' + (c.txId ? ' Giao dịch chuyển khoản tương ứng cũng sẽ bị xoá.' : ''), { okLabel: 'Xoá', danger: true })) return;
+    // Khoản góp TỰ liên kết từ giao dịch có sẵn (lương, chuyển khoản…) → chỉ gỡ liên kết,
+    // KHÔNG xoá giao dịch thật của người dùng (trước đây xoá luôn → mất GD + lệch số dư).
+    const ownsTx = c.txId && !c._autoLinked;
+    if (!await QLT_UI.confirm('Xoá đóng góp này?' + (ownsTx ? ' Giao dịch chuyển khoản tương ứng cũng sẽ bị xoá.' : (c.txId ? ' Giao dịch gốc vẫn được giữ nguyên.' : '')), { okLabel: 'Xoá', danger: true })) return;
 
-    if (c.txId) {
+    if (ownsTx) {
       const oldTx = this.state.transactions.find(t => t.id === c.txId);
       if (oldTx) {
         await this.applyBalanceDelta(oldTx, -1);
@@ -7686,6 +7726,9 @@ const App = {
   async saveLoan() {
     const loan = this.state.editingLoan;
     if (!loan) return;
+    if (this._savingLoan) return;
+    // Giá trị trước khi sửa (để cập nhật giao dịch gốc / số dư ví)
+    const orig = loan.id ? JSON.parse(JSON.stringify(this.state.loans.find(l => l.id === loan.id) || {})) : null;
     loan.counterparty = $('#loanCounterparty').value.trim();
     loan.principal = readAmount($('#loanPrincipal'));
     loan.accountId = $('#loanAccount').value;
@@ -7705,8 +7748,40 @@ const App = {
       loan.createdAt = Date.now();
     }
 
+    this._savingLoan = true;
+    try {
     // Lưu loan trước để có id (nếu mới)
     const saved = await window.QLT_Store.put('loans', loan);
+
+    // SỬA khoản cũ: giao dịch gốc + số dư ví phải đổi theo số tiền / ví / ngày mới
+    // (trước đây chỉ sửa khoản vay → ví vẫn trừ theo số tiền cũ).
+    if (!isNew && orig) {
+      const changed = orig.principal !== loan.principal || orig.accountId !== loan.accountId || orig.date !== loan.date || orig.counterparty !== loan.counterparty;
+      if (changed && loan._principalTxId) {
+        const ptx = await window.QLT_Store.get('transactions', loan._principalTxId);
+        if (ptx) {
+          await this.applyBalanceDelta(ptx, -1);
+          ptx.amount = loan.principal;
+          ptx.accountId = loan.accountId;
+          ptx.date = loan.date;
+          ptx.note = loan.type === 'lend' ? `Cho ${loan.counterparty} vay` : `Vay từ ${loan.counterparty}`;
+          await this.applyBalanceDelta(ptx, +1);
+          await window.QLT_Store.put('transactions', ptx);
+        }
+      } else if (changed && !loan._principalTxId && (orig.principal !== loan.principal || orig.accountId !== loan.accountId)) {
+        // Khoản cũ (không có giao dịch gốc): số dư ví đã bị trừ/cộng trực tiếp → điều chỉnh chênh lệch
+        const sign = loan.type === 'lend' ? -1 : +1;
+        const adj = async (accId, delta) => {
+          if (!accId || !delta) return;
+          const acc = await window.QLT_Store.get('accounts', accId);
+          if (!acc) return;
+          acc.balance = (Number(acc.balance) || 0) + delta;
+          await window.QLT_Store.put('accounts', acc);
+        };
+        await adj(orig.accountId, -sign * (orig.principal || 0));
+        await adj(loan.accountId, sign * loan.principal);
+      }
+    }
 
     // Khi tạo mới: sinh giao dịch tương ứng (xuất hiện trong danh sách Giao dịch)
     // - lend  → expense, danh mục "Cho vay"
@@ -7733,6 +7808,9 @@ const App = {
     }
 
     await this.scheduleLoanNotif(saved);
+    } finally {
+      this._savingLoan = false;
+    }
     await this.reload();
     $('#loanModal').classList.remove('open');
     this.renderLoans();
@@ -8999,7 +9077,7 @@ const App = {
     const tx = {
       type: parsed.type,
       amount: parsed.amount,
-      date: _now.toISOString().slice(0, 10),
+      date: ymdLocal(_now),
       time: String(_now.getHours()).padStart(2, '0') + ':' + String(_now.getMinutes()).padStart(2, '0'),
       accountId,
       toAccountId: parsed.toAccountId || null,
@@ -9269,7 +9347,7 @@ const App = {
     let lastCumul = 0;
     let monthIdx = 0;
     while (cur <= endD) {
-      const ym = cur.toISOString().slice(0, 7);
+      const ym = ymdLocal(cur).slice(0, 7);
       if (cumulByMonth[ym] != null) lastCumul = cumulByMonth[ym];
       const ideal = Math.min(target, Math.round(target * monthIdx / plannedMonths));
       // actual chỉ tính tới hôm nay (sau đó null để chart break line)
@@ -9286,8 +9364,7 @@ const App = {
     }
 
     // Compute current pace (avg/tháng 3 tháng gần nhất)
-    const threeMonthsAgo = new Date();
-    threeMonthsAgo.setMonth(threeMonthsAgo.getMonth() - 3);
+    const threeMonthsAgo = addMonthsClamped(new Date(), -3);
     const recentSum = contributions
       .filter(c => c.date && new Date(c.date) >= threeMonthsAgo)
       .reduce((s, c) => s + (c.amount || 0), 0);
@@ -9302,7 +9379,7 @@ const App = {
       monthsToTarget = Math.ceil(remaining / currentPace);
       const d = new Date();
       d.setMonth(d.getMonth() + monthsToTarget);
-      projectedEnd = d.toISOString().slice(0, 10);
+      projectedEnd = ymdLocal(d);
     }
 
     // Required pace to hit deadline
@@ -9765,7 +9842,7 @@ const App = {
 
     // Date + time = now
     const _now = new Date();
-    document.getElementById('favConfirmDate').value = _now.toISOString().slice(0, 10);
+    document.getElementById('favConfirmDate').value = ymdLocal(_now);
     document.getElementById('favConfirmTime').value =
       String(_now.getHours()).padStart(2, '0') + ':' + String(_now.getMinutes()).padStart(2, '0');
 
@@ -9974,7 +10051,7 @@ const App = {
     const tx = {
       type: fav.type,
       amount: fav.amount,
-      date: _now.toISOString().slice(0, 10),
+      date: ymdLocal(_now),
       time: String(_now.getHours()).padStart(2, '0') + ':' + String(_now.getMinutes()).padStart(2, '0'),
       accountId: fav.accountId,
       toAccountId: fav.toAccountId || null,
@@ -10085,7 +10162,7 @@ const App = {
     // Last 60 days
     const cutoff = new Date();
     cutoff.setDate(cutoff.getDate() - 60);
-    const cutoffStr = cutoff.toISOString().slice(0, 10);
+    const cutoffStr = ymdLocal(cutoff);
     const recent = txs.filter(t => t.date >= cutoffStr);
 
     // Group by (categoryId, rounded amount)
@@ -10244,8 +10321,8 @@ const App = {
       const d = new Date(todayDate.getFullYear(), todayDate.getMonth() - i + 1, 0);
       // Nếu d > today → use today (current month chưa kết thúc)
       const targetDate = d > todayDate ? todayDate : d;
-      const dateStr = targetDate.toISOString().slice(0, 10);
-      const targetMonth = targetDate.toISOString().slice(0, 7);
+      const dateStr = ymdLocal(targetDate);
+      const targetMonth = ymdLocal(targetDate).slice(0, 7);
 
       // SKIP nếu tháng này TRƯỚC tháng có tx đầu tiên — không có data thật
       if (targetMonth < earliestMonth) continue;
@@ -10308,7 +10385,7 @@ const App = {
     const todayStr = today();
     const endDate = new Date(todayStr + 'T00:00:00');
     endDate.setDate(endDate.getDate() + days);
-    const endStr = endDate.toISOString().slice(0, 10);
+    const endStr = ymdLocal(endDate);
 
     // 1. Build events từ recurring rules
     const events = {}; // { 'YYYY-MM-DD': [items] }
@@ -10402,7 +10479,7 @@ const App = {
     let cur = new Date(todayStr + 'T00:00:00');
     const endD = new Date(endStr + 'T00:00:00');
     while (cur <= endD) {
-      allDates.push(cur.toISOString().slice(0, 10));
+      allDates.push(ymdLocal(cur));
       cur.setDate(cur.getDate() + 1);
     }
 
@@ -10486,7 +10563,7 @@ const App = {
     // Chỉ xét tx 90 ngày gần đây (pattern còn relevant)
     const cutoff = new Date();
     cutoff.setDate(cutoff.getDate() - 90);
-    const cutoffStr = cutoff.toISOString().slice(0, 10);
+    const cutoffStr = ymdLocal(cutoff);
     const recentTxs = txs.filter(t => t.date >= cutoffStr);
 
     // Group by (categoryId, rounded amount)
@@ -10558,7 +10635,7 @@ const App = {
       const lastTx = sorted[sorted.length - 1];
       const nextDate = new Date(lastTx.date + 'T00:00:00');
       nextDate.setDate(nextDate.getDate() + Math.round(avgInterval));
-      const nextDateStr = nextDate.toISOString().slice(0, 10);
+      const nextDateStr = ymdLocal(nextDate);
 
       const cat = this.state.categories.find(c => c.id === sample.categoryId);
 
@@ -10912,7 +10989,7 @@ const App = {
     const tx = {
       type: m.diff > 0 ? 'expense' : 'income',
       amount: Math.abs(m.diff),
-      date: _now.toISOString().slice(0, 10),
+      date: ymdLocal(_now),
       time: String(_now.getHours()).padStart(2, '0') + ':' + String(_now.getMinutes()).padStart(2, '0'),
       accountId: m.accountId,
       categoryId: null,
@@ -11501,7 +11578,27 @@ const App = {
   // - autoSave=true (default): cố gắng save tx ngay nếu đủ field
   // - silent=true: không show toast (cho auto flow), false: show toast
   // Trả về: { savedCount, pending, totalScanned, errorCount }
-  async _processBankNotifications({ silent = false } = {}) {
+  // Không cho 2 lượt quét chạy song song (mở app + resume + bấm Quét cùng lúc) — trước đây
+  // cả 2 lượt cùng lấy 1 thông báo chưa xử lý → ghi trùng giao dịch + trừ tiền 2 lần.
+  async _processBankNotifications(opts = {}) {
+    if (this._notifScanRunning) {
+      // Đang quét → đánh dấu quét lại 1 lần nữa sau lượt hiện tại, rồi chờ kết quả chung
+      this._notifScanAgain = true;
+      return this._notifScanRunning;
+    }
+    this._notifScanRunning = (async () => {
+      let res;
+      do {
+        this._notifScanAgain = false;
+        res = await this._processBankNotificationsImpl(opts);
+      } while (this._notifScanAgain);
+      return res;
+    })();
+    try { return await this._notifScanRunning; }
+    finally { this._notifScanRunning = null; }
+  },
+
+  async _processBankNotificationsImpl({ silent = false } = {}) {
     const NR = window.Capacitor?.Plugins?.NotificationReader;
     const Parser = window.QLT_SmsBankParser;
     const result = { savedCount: 0, pending: [], totalScanned: 0, errorCount: 0 };
@@ -11550,6 +11647,7 @@ const App = {
 
     const processedSmsHashes = JSON.parse(localStorage.getItem('qlt_sms_processed') || '{}');
     const sbnKeysSeen = [];
+    const batchSaved = [];
     const autoSaveEnabled = localStorage.getItem('qlt_notif_autosave') !== 'off';
 
     for (const notif of notifs) {
@@ -11573,11 +11671,10 @@ const App = {
         sbnKeysSeen.push(notif.sbnKey);
         continue;
       }
-      const dup = (this.state.transactions || []).find(t => {
-        if (t.amount !== parsed.amount || t.type !== parsed.type) return false;
-        const notifDateStr = new Date(notif.postTime).toISOString().slice(0, 10);
-        return t.date === notifDateStr;
-      });
+      const notifDateStr = ymdLocal(new Date(notif.postTime));
+      // So trùng cả với GD vừa ghi trong CHÍNH lượt quét này (state chỉ reload sau vòng lặp)
+      const dup = (this.state.transactions || []).concat(batchSaved).find(t =>
+        t.amount === parsed.amount && t.type === parsed.type && t.date === notifDateStr);
       if (dup) {
         processedSmsHashes[parsed.hash] = { skipped: true, ts: Date.now(), src: 'notif' };
         sbnKeysSeen.push(notif.sbnKey);
@@ -11591,6 +11688,8 @@ const App = {
           await this._saveSmsAsTx(parsed);
           result.savedCount++;
           sbnKeysSeen.push(notif.sbnKey);
+          batchSaved.push({ amount: parsed.amount, type: parsed.type, date: notifDateStr });
+          processedSmsHashes[parsed.hash] = processedSmsHashes[parsed.hash] || { ts: Date.now(), src: 'notif' };
           continue;
         } catch (saveErr) {
           // Auto-save fail (vd thiếu ví) → fallback queue
@@ -11601,7 +11700,9 @@ const App = {
       // AutoSave off HOẶC auto-save fail → add vào pending queue
       result.pending.push(parsed);
     }
-    localStorage.setItem('qlt_sms_processed', JSON.stringify(processedSmsHashes));
+    // Gộp với bản mới nhất (_saveSmsAsTx cũng ghi vào đây) thay vì ghi đè bản đọc từ đầu
+    const latestHashes = JSON.parse(localStorage.getItem('qlt_sms_processed') || '{}');
+    localStorage.setItem('qlt_sms_processed', JSON.stringify(Object.assign(latestHashes, processedSmsHashes)));
 
     if (sbnKeysSeen.length > 0) {
       try { await NR.markProcessed({ sbnKeys: sbnKeysSeen }); } catch (_) {}
@@ -11714,7 +11815,7 @@ const App = {
             if (t.type !== parsed.type) return false;
             // So date string YYYY-MM-DD
             const tDate = t.date;
-            const smsDateStr = new Date(smsTime).toISOString().slice(0, 10);
+            const smsDateStr = ymdLocal(new Date(smsTime));
             return tDate === smsDateStr;
           });
           if (dup) {
@@ -11917,11 +12018,17 @@ const App = {
     // (3+4) Alias match — dùng normalizeVi() có sẵn + bỏ thêm space/dấu/chấm
     const norm = s => normalizeVi(s).replace(/[^a-z0-9]/g, '');
     const aliases = (window.QLT_SmsBankParser?.BANK_ALIASES?.[bankCode]) || [bankCode];
-    const byAlias = accounts.find(a => {
-      const name = norm(a.name);
-      const bank = norm(a.bank);
-      return aliases.some(al => name.includes(al) || bank.includes(al));
-    });
+    // Alias ngắn (≤3 ký tự: mb, tcb, acb, vib…) chỉ khớp khi là đầu 1 từ trong tên,
+    // tránh "mb" khớp nhầm bên trong "Techco-mb-ank".
+    const tokens = s => normalizeVi(s || '').split(/[^a-z0-9]+/).filter(Boolean);
+    const matches = (raw) => {
+      const joined = norm(raw);
+      const toks = tokens(raw);
+      return aliases.some(al => al.length <= 3
+        ? toks.some(t => t === al || t.startsWith(al))
+        : joined.includes(al));
+    };
+    const byAlias = accounts.find(a => matches(a.name) || matches(a.bank));
     if (byAlias) return byAlias;
 
     return null;
@@ -11968,7 +12075,7 @@ const App = {
 
     // Extract date + time từ notif/SMS timestamp (chính xác lúc bank gửi notif)
     const notifDate = new Date(parsedSms.date);
-    const dateStr = notifDate.toISOString().slice(0, 10);
+    const dateStr = ymdLocal(notifDate);
     const timeStr = String(notifDate.getHours()).padStart(2, '0') + ':' +
                     String(notifDate.getMinutes()).padStart(2, '0');
 
@@ -12095,7 +12202,7 @@ const App = {
         const dateEl = $('#txDate');
         if (amtEl) amtEl.value = Number(parsedSms.amount).toLocaleString('vi-VN');
         if (noteEl) noteEl.value = parsedSms.note || '';
-        if (dateEl) dateEl.value = new Date(parsedSms.date).toISOString().slice(0, 10);
+        if (dateEl) dateEl.value = ymdLocal(new Date(parsedSms.date));
         QLT_UI.toast('Đã pre-fill từ SMS — chỉnh + Lưu', { type: 'info', duration: 2500 });
       }, 300);
     }, 250);
@@ -13473,7 +13580,21 @@ const App = {
     }
   },
 
-  async saveTx() {
+  // Chặn bấm Lưu 2 lần / auto-save chạy chồng → trước đây số dư ví bị cộng/trừ 2 lần.
+  async saveTx(...args) {
+    if (this._savingTx) return;
+    this._savingTx = true;
+    const btn = $('#txSave');
+    if (btn) btn.disabled = true;
+    try {
+      return await this._saveTxImpl(...args);
+    } finally {
+      this._savingTx = false;
+      if (btn) btn.disabled = false;
+    }
+  },
+
+  async _saveTxImpl() {
     const t = this.state.editingTx;
     t.type = $('#txForm').dataset.type;
     t.amount = readAmount($('#txAmount'));
@@ -13657,7 +13778,7 @@ const App = {
     //    Ngưỡng giảm: 50k (thay 100k) + history 3 (thay 5) + 2× (thay 2.5×)
     if (cat && tx.amount >= 50000) {
       const since = new Date(now); since.setDate(since.getDate() - 90);
-      const sinceStr = since.toISOString().slice(0, 10);
+      const sinceStr = ymdLocal(since);
       const past = txs.filter(t => t.type === 'expense'
           && t.categoryId === tx.categoryId
           && t.date >= sinceStr
@@ -13681,7 +13802,7 @@ const App = {
       .reduce((s, t) => s + t.amount, 0);
     if (todayTotal >= 100000) {
       const days30 = new Date(now); days30.setDate(days30.getDate() - 30);
-      const days30Str = days30.toISOString().slice(0, 10);
+      const days30Str = ymdLocal(days30);
       const past30 = txs.filter(t => t.type === 'expense' && t.date >= days30Str && t.date < todayStr);
       if (past30.length >= 3) {
         const distinctDays = new Set(past30.map(t => t.date));
@@ -13701,7 +13822,7 @@ const App = {
     // 4) Cùng category xuất hiện ≥3 lần trong 7 ngày (giảm từ 5)
     if (cat) {
       const week = new Date(now); week.setDate(week.getDate() - 6);
-      const weekStr = week.toISOString().slice(0, 10);
+      const weekStr = ymdLocal(week);
       const sameCatWeek = txs.filter(t => t.type === 'expense'
           && t.categoryId === tx.categoryId
           && t.date >= weekStr).length;
@@ -13841,6 +13962,7 @@ const App = {
     const snapshot = JSON.parse(JSON.stringify(t));
     await this.applyBalanceDelta(t, -1);
     await window.QLT_Store.del('transactions', t.id);
+    await this._unlinkGoalContribsForTx(t.id);
     await this.reload();
     $('#txModal').classList.remove('open');
     this.switchTab(this.state.currentTab);
@@ -13902,7 +14024,7 @@ const App = {
 
     // 2) Tương quan với ví — top categories từng dùng với ví này
     if (accountId) {
-      const walletTxs = txs.filter(t => t.accountId === accountId && t.date >= days90.toISOString().slice(0, 10));
+      const walletTxs = txs.filter(t => t.accountId === accountId && t.date >= ymdLocal(days90));
       const walletCount = {};
       for (const t of walletTxs) {
         if (t.categoryId) walletCount[t.categoryId] = (walletCount[t.categoryId] || 0) + 1;
@@ -13919,7 +14041,7 @@ const App = {
     // 3) Gần đây (7 ngày)
     const recentCount = {};
     for (const t of txs) {
-      if (t.date >= days7.toISOString().slice(0, 10) && t.categoryId) {
+      if (t.date >= ymdLocal(days7) && t.categoryId) {
         recentCount[t.categoryId] = (recentCount[t.categoryId] || 0) + 1;
       }
     }
@@ -15798,9 +15920,8 @@ const App = {
   // Tính ngày đáo hạn = startDate + termMonths
   computeMaturityDate(startDate, termMonths) {
     if (!startDate || !termMonths) return '';
-    const d = new Date(startDate + 'T00:00:00');
-    d.setMonth(d.getMonth() + parseInt(termMonths, 10));
-    return d.toISOString().slice(0, 10);
+    const d = addMonthsClamped(new Date(startDate + 'T00:00:00'), parseInt(termMonths, 10));
+    return ymdLocal(d);
   },
 
   // Đọc termMonths hiện tại từ form (xử lý 'custom')
@@ -16078,7 +16199,7 @@ const App = {
 
       // Tạo sổ mới
       const oldStart = new Date(acc.maturityDate + 'T00:00:00');
-      const newStart = oldStart.toISOString().slice(0, 10);
+      const newStart = ymdLocal(oldStart);
       const newMaturity = this.computeMaturityDate(newStart, acc.termMonths || 6);
       const newAcc = {
         name: acc.name,
@@ -16889,11 +17010,11 @@ const App = {
     if (f.period === 'last-month') {
       const d = new Date(now.getFullYear(), now.getMonth() - 1, 1);
       const last = new Date(now.getFullYear(), now.getMonth(), 0);
-      return { from: d.toISOString().slice(0, 10), to: last.toISOString().slice(0, 10) };
+      return { from: ymdLocal(d), to: ymdLocal(last) };
     }
     if (f.period === 'quarter') {
-      const d = new Date(now); d.setMonth(d.getMonth() - 2); d.setDate(1);
-      return { from: d.toISOString().slice(0, 10), to: today_ };
+      const d = new Date(now.getFullYear(), now.getMonth() - 2, 1);
+      return { from: ymdLocal(d), to: today_ };
     }
     if (f.period === 'year') {
       return { from: now.getFullYear() + '-01-01', to: today_ };
@@ -17068,25 +17189,21 @@ const App = {
       const start = rule.startDate
         ? new Date(rule.startDate + 'T00:00:00')
         : from;
-      const startMonth = start.getMonth();
-      const startDay = start.getDate();
-      // Tìm tháng kế tiếp trong dãy startMonth, startMonth+3, startMonth+6, ...
-      let cand = new Date(from.getFullYear(), startMonth, startDay);
-      while (cand < from) {
-        cand.setMonth(cand.getMonth() + 3);
-      }
-      // Adjust cho ngày invalid (vd start ngày 31, tháng có 30 ngày)
-      if (cand.getDate() !== startDay) {
-        cand = new Date(cand.getFullYear(), cand.getMonth() + 1, 0); // last day of month
-      }
-      return ymdLocal(cand);
+      // Dãy ngày: start, start+3 tháng, start+6 tháng… (ngày chặn ở cuối tháng, vd 31 → 30/4)
+      const at = q => addMonthsClamped(start, 3 * q);
+      const monthsDiff = (from.getFullYear() - start.getFullYear()) * 12 + (from.getMonth() - start.getMonth());
+      let q = Math.max(0, Math.floor(monthsDiff / 3) - 1);
+      while (at(q) < from) q++;
+      return ymdLocal(at(q));
     }
     if (rule.frequency === 'yearly') {
       const start = rule.startDate
         ? new Date(rule.startDate + 'T00:00:00')
         : from;
-      const cand = new Date(from.getFullYear(), start.getMonth(), start.getDate());
-      if (cand < from) cand.setFullYear(from.getFullYear() + 1);
+      // 29/02 → năm không nhuận dùng 28/02 (trước đây tràn sang 01/03)
+      const atYear = y => new Date(y, start.getMonth(), Math.min(start.getDate(), new Date(y, start.getMonth() + 1, 0).getDate()));
+      let cand = atYear(from.getFullYear());
+      if (cand < from) cand = atYear(from.getFullYear() + 1);
       return ymdLocal(cand);
     }
     // SAFETY: frequency không recognized → return null thay vì fromDate.
@@ -17271,11 +17388,11 @@ const App = {
       });
       this.bindEmptyCTA(wrap, () => this.openRecurringModal(null));
     } else {
-      const freqLabels = { daily: 'mỗi ngày', weekly: 'mỗi tuần', monthly: 'mỗi tháng', yearly: 'mỗi năm' };
+      const freqLabels = { daily: 'mỗi ngày', weekly: 'mỗi tuần', biweekly: '2 tuần/lần', monthly: 'mỗi tháng', quarterly: '3 tháng/lần', yearly: 'mỗi năm' };
       const today_ = today();
       wrap.innerHTML = rules.map(r => {
         const nextDate = this.recurringNextDate(r, r.lastRunDate
-          ? (() => { const d = new Date(r.lastRunDate); d.setDate(d.getDate() + 1); return d.toISOString().slice(0,10); })()
+          ? (() => { const d = new Date(r.lastRunDate); d.setDate(d.getDate() + 1); return ymdLocal(d); })()
           : (r.startDate || today_));
         const acc = this.state.accounts.find(a => a.id === r.accountId)?.name || '?';
         const sign = r.type === 'income' ? '+' : (r.type === 'expense' ? '-' : '↻');
@@ -17390,6 +17507,8 @@ const App = {
     else if (freq === 'weekly') hint.textContent = `Mỗi tuần vào ${['Chủ nhật','Thứ 2','Thứ 3','Thứ 4','Thứ 5','Thứ 6','Thứ 7'][dow]}`;
     else if (freq === 'daily') hint.textContent = 'Mỗi ngày';
     else if (freq === 'yearly') hint.textContent = 'Mỗi năm vào ngày ' + ($('#recStartDate').value || today());
+    else if (freq === 'biweekly') hint.textContent = '2 tuần/lần, tính từ ngày bắt đầu ' + ($('#recStartDate').value || today());
+    else if (freq === 'quarterly') hint.textContent = '3 tháng/lần, tính từ ngày bắt đầu ' + ($('#recStartDate').value || today());
   },
 
   async saveRecurring() {
@@ -17402,6 +17521,9 @@ const App = {
     r.toAccountId = r.type === 'transfer' ? $('#recToAccount').value : null;
     r.categoryId = r.type !== 'transfer' ? $('#recCategory').value : null;
     r.frequency = $('#recFrequency').value;
+    if (!['daily', 'weekly', 'biweekly', 'monthly', 'quarterly', 'yearly'].includes(r.frequency)) {
+      QLT_UI.toast('Chọn tần suất lặp lại', { type: 'error' }); return;
+    }
     r.dayOfMonth = $('#recDayOfMonth').value;
     r.dayOfWeek = parseInt($('#recDayOfWeek').value, 10);
     r.startDate = $('#recStartDate').value || today();
@@ -17497,10 +17619,10 @@ const App = {
     const maint = v.maint;
 
     // Tổng chi tháng này (xăng + bảo dưỡng)
-    const ym = new Date().toISOString().slice(0, 7);
+    const ym = ymdLocal(new Date()).slice(0, 7);
     const prevYm = (() => {
-      const d = new Date(); d.setMonth(d.getMonth() - 1);
-      return d.toISOString().slice(0, 7);
+      const n = new Date();
+      return ymdLocal(new Date(n.getFullYear(), n.getMonth() - 1, 1)).slice(0, 7);
     })();
     let monthSpend = 0, prevMonthSpend = 0;
     for (const x of [...fuel, ...maint]) {

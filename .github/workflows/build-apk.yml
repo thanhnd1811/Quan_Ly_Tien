@@ -369,6 +369,18 @@ jobs:
                   print('::error::FAILED to add POST_NOTIFICATIONS')
                   sys.exit(1)
 
+          # 1fg) REQUEST_IGNORE_BATTERY_OPTIMIZATIONS — nút "Tắt tối ưu pin" (NotificationReader).
+          # Thiếu quyền này → hộp thoại hệ thống tự đóng ngay, nút không có tác dụng.
+          if 'REQUEST_IGNORE_BATTERY_OPTIMIZATIONS' not in m:
+              perm = '    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />\n'
+              new_m, n = re.subn(r'(\s*<application\b)', '\n' + perm + r'\1', m, count=1)
+              if n > 0:
+                  m = new_m
+                  print('OK: REQUEST_IGNORE_BATTERY_OPTIMIZATIONS permission added')
+              else:
+                  print('::error::FAILED to add REQUEST_IGNORE_BATTERY_OPTIMIZATIONS')
+                  sys.exit(1)
+
           # 1f) READ_SMS permission — đọc tin nhắn ngân hàng (SMS Banking Parser)
           # User phải explicit grant runtime — Android bảo vệ chặt SMS permission.
           # App chỉ đọc local, không gửi SMS đi đâu.

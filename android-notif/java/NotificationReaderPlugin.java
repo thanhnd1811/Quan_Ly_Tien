@@ -117,19 +117,22 @@ public class NotificationReaderPlugin extends Plugin {
                 keysToMark.add(sbnKeys.getString(i));
             }
 
-            SharedPreferences prefs = getContext()
-                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
-            String existing = prefs.getString(KEY_NOTIFICATIONS, "[]");
-            JSONArray arr = new JSONArray(existing);
             int updated = 0;
-            for (int i = 0; i < arr.length(); i++) {
-                JSONObject o = arr.getJSONObject(i);
-                if (keysToMark.contains(o.optString("sbnKey"))) {
-                    o.put("processed", true);
-                    updated++;
+            // Cùng khoá với Service.saveNotification → không ghi đè lẫn nhau
+            synchronized (NotificationReaderService.CACHE_LOCK) {
+                SharedPreferences prefs = getContext()
+                    .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+                String existing = prefs.getString(KEY_NOTIFICATIONS, "[]");
+                JSONArray arr = new JSONArray(existing);
+                for (int i = 0; i < arr.length(); i++) {
+                    JSONObject o = arr.getJSONObject(i);
+                    if (keysToMark.contains(o.optString("sbnKey"))) {
+                        o.put("processed", true);
+                        updated++;
+                    }
                 }
+                prefs.edit().putString(KEY_NOTIFICATIONS, arr.toString()).commit();
             }
-            prefs.edit().putString(KEY_NOTIFICATIONS, arr.toString()).apply();
 
             JSObject ret = new JSObject();
             ret.put("updated", updated);

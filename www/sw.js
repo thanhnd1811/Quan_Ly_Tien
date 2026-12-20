@@ -1,4 +1,4 @@
-const CACHE = 'qltien-v13';
+const CACHE = 'qltien-v14';
 const ASSETS = [
   './',
   './index.html',

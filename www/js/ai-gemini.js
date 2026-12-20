@@ -368,7 +368,7 @@
       const prompt = `Phân tích ảnh hoá đơn / biên lai mua hàng (tiếng Việt). Trích xuất các trường:
 
 - merchant: TÊN CỬA HÀNG/QUÁN gọn (vd "ONOFF", "Highlands Coffee", "Bách Hoá Xanh"). KHÔNG kèm địa chỉ.
-- date: ngày giao dịch dạng YYYY-MM-DD. Nếu không có dùng hôm nay (${(new Date()).toISOString().slice(0,10)}).
+- date: ngày giao dịch dạng YYYY-MM-DD. Nếu không có dùng hôm nay (${(d => d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'))(new Date())}).
 - amount: SỐ TIỀN USER THỰC TRẢ — số nguyên VND, KHÔNG có dấu chấm/phẩy.
 
 QUY TẮC TÍNH AMOUNT (rất quan trọng):

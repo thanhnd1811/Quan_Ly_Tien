@@ -47,26 +47,51 @@
     return null;
   }
 
-  // Parse số tiền VND từ string. VD: "50,000VND" / "50.000 VND" / "1,234,567đ"
+  // Đơn vị tiền sau số: VND / VNĐ / đ / d. Không dùng \b vì "đ"/"Đ" không phải ký tự
+  // "word" trong regex JS → "150.000đ " trước đây không khớp.
+  const CUR = '(?:VND|VNĐ|VNđ|đ|Đ|d)(?![A-Za-z0-9À-ỹ])';
+  const AMT_CUR = new RegExp('([+-]?[\\d][\\d,.]*)\\s*' + CUR, 'i');
+
+  // Parse số tiền VND từ string. VD: "50,000VND" / "50.000 VND" / "1,234,567đ" / "2,000,000.00"
   function parseAmount(str) {
     if (!str) return null;
-    // Bỏ tất cả ký tự không phải số → parseInt
-    const cleaned = String(str).replace(/[^\d]/g, '');
+    let s = String(str).trim().replace(/[.,]+$/, '');
+    // Phần lẻ ".00" / ",00" ở cuối (sau nhóm hàng nghìn) → bỏ, trước đây bị nhân 100 lần
+    s = s.replace(/^([+-]?\d{1,3}(?:[.,]\d{3})*)[.,]\d{1,2}$/, '$1');
+    const cleaned = s.replace(/[^\d]/g, '');
     const n = parseInt(cleaned, 10);
     return isNaN(n) ? null : n;
+  }
+
+  // Bỏ dấu tiếng Việt + đ→d, chữ thường — để so từ khoá
+  function plain(str) {
+    return String(str || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+      .replace(/đ/g, 'd').replace(/Đ/g, 'D').toLowerCase();
+  }
+
+  // Ghi chú sau "ND:" / "Noi dung:" / "Mo ta:"… — "ND" phải đứng riêng (không phải đuôi của "VND")
+  const NOTE_RE = /(?:^|[^A-Za-z])(?:(?:Noi dung|Nội dung|Mo ta|Mô tả|Description|Memo)\s*[:\s]|ND\s*:)\s*([^\n|]+?)(?=\.\s|\.$|\||\n|$)/i;
+  function extractNote(body) {
+    const m = String(body || '').match(NOTE_RE);
+    return m ? m[1].trim() || null : null;
   }
 
   // Detect type: 'expense' (trừ tiền) | 'income' (cộng tiền)
   // Heuristic: dấu - hoặc chữ "trừ", "GD: -" → expense
   //            dấu + hoặc "cộng", "GD: +", "nhận" → income
   function detectType(body, amountStr) {
-    const b = body.toLowerCase();
-    // Có dấu - rõ ràng trước số tiền
+    // Có dấu - / + rõ ràng trước số tiền
     if (amountStr && /^-/.test(amountStr.trim())) return 'expense';
     if (amountStr && /^\+/.test(amountStr.trim())) return 'income';
-    // Keywords
-    if (/(trừ|chi|gd:\s*-|rút|chuyển ra|thanh toán|mua hàng|qr-|pay)/.test(b)) return 'expense';
-    if (/(cộng|nhận|gd:\s*\+|thu|chuyển vào|hoàn tiền|lãi)/.test(b)) return 'income';
+    // Từ khoá (đã bỏ dấu), khớp nguyên từ. Trước đây "chi" khớp cả "Chi tiet", "chi nhanh";
+    // "pay" khớp "ipay"; "thu" khớp "thu phi" → tin nhận tiền bị tính thành chi.
+    const b = plain(body);
+    const EXP = /(?:\b(?:tru|rut(?: tien)?|chuyen ra|chuyen di|thanh toan|mua hang|ghi no|debit|chi tieu|tt hoa don)\b|gd:\s*-)/;
+    const INC = /(?:\b(?:cong|nhan(?: tien)?|chuyen vao|tien vao|hoan tien|ghi co|credit|tra lai|tien lai)\b|gd:\s*\+)/;
+    const e = b.search(EXP), i = b.search(INC);
+    if (e >= 0 && i >= 0) return i < e ? 'income' : 'expense'; // từ khoá xuất hiện trước thắng
+    if (i >= 0) return 'income';
+    if (e >= 0) return 'expense';
     // Default expense (đa số SMS NH là chi)
     return 'expense';
   }
@@ -82,15 +107,15 @@
     const bN = body.normalize('NFD').replace(/[̀-ͯ]/g, '');
     const patterns = [
       // "So du mới / con lai / kha dung / hien tai / cuoi" + variants
-      /(?:so du(?:\s+(?:moi|con lai|kha dung|hien tai|cuoi|sau gd|sau cùng))?)\s*[:=]?\s*([\d,.]+)\s*(?:VND|VNĐ|đ|d)\b/i,
+      /(?:so du(?:\s+(?:moi|con lai|kha dung|hien tai|cuoi|sau gd|sau cùng))?)\s*[:=]?\s*([\d,.]+)\s*(?:VND|VNĐ|VNđ|đ|Đ|d)(?![A-Za-z0-9À-ỹ])/i,
       // SDC, SDCK (Vietcombank)
-      /\bSDC[K]?\s*[:=]?\s*([\d,.]+)\s*(?:VND|VNĐ|đ|d)\b/i,
+      /\bSDC[K]?\s*[:=]?\s*([\d,.]+)\s*(?:VND|VNĐ|VNđ|đ|Đ|d)(?![A-Za-z0-9À-ỹ])/i,
       // SD (BIDV), nhưng tránh bắt "TK 12345 SD..." khi SD đứng cạnh số TK
-      /(?:^|[^A-Z])SD\s*[:=]?\s*([\d,.]+)\s*(?:VND|VNĐ|đ|d)\b/i,
+      /(?:^|[^A-Z])SD\s*[:=]?\s*([\d,.]+)\s*(?:VND|VNĐ|VNđ|đ|Đ|d)(?![A-Za-z0-9À-ỹ])/i,
       // Balance (English fallback)
-      /\bBalance\s*[:=]?\s*([\d,.]+)\s*(?:VND|VNĐ|đ|d)\b/i,
+      /\bBalance\s*[:=]?\s*([\d,.]+)\s*(?:VND|VNĐ|VNđ|đ|Đ|d)(?![A-Za-z0-9À-ỹ])/i,
       // "Available", "Avail balance"
-      /\bAvail(?:able)?(?:\s+balance)?\s*[:=]?\s*([\d,.]+)\s*(?:VND|VNĐ|đ|d)\b/i
+      /\bAvail(?:able)?(?:\s+balance)?\s*[:=]?\s*([\d,.]+)\s*(?:VND|VNĐ|VNđ|đ|Đ|d)(?![A-Za-z0-9À-ỹ])/i
     ];
     for (const p of patterns) {
       const m = bN.match(p);
@@ -111,7 +136,7 @@
   //   2. SMS chuyển khoản: "VCB: GD chuyen khoan ... Noi dung: ..."
   //   3. App notif: "Số dư TK VCB 0611...170 +18,451,138 VND lúc HH:MM:SS. Số dư N VND. Ref //SAL_CODE//<DESCRIPTION>"
   function parseVCB(body) {
-    const amtMatch = body.match(/([+-]?[\d,.]+)\s*(?:VND|đ)\b/i);
+    const amtMatch = body.match(AMT_CUR);
     if (!amtMatch) return null;
     const amount = parseAmount(amtMatch[1]);
     if (!amount) return null;
@@ -122,9 +147,9 @@
 
     // Note extraction — thử nhiều format theo thứ tự ưu tiên:
     let note = null;
+    let m;
     // (1) Format SMS cũ: "Noi dung: ABC" / "ND: ABC" / "Mo ta: ABC"
-    let m = body.match(/(?:Noi dung|ND|Mo ta|Description)[:\s]+([^\n.]+)/i);
-    if (m) note = m[1].trim();
+    note = extractNote(body);
     // (2) Format App notif: "Ref //SAL2026132S069035548002//DHNT CHI TIEN LUONG..."
     //     Description sau dấu // thứ 2, kéo đến cuối line / cuối string.
     if (!note) {
@@ -148,7 +173,7 @@
 
   // Techcombank: "TK 1903xxxxxxx Phat sinh GD: -500,000 VND luc HH:mm DD/MM/YYYY..."
   function parseTCB(body) {
-    const amtMatch = body.match(/([+-]?[\d,.]+)\s*VND/i);
+    const amtMatch = body.match(AMT_CUR);
     if (!amtMatch) return null;
     const amount = parseAmount(amtMatch[1]);
     if (!amount) return null;
@@ -156,8 +181,7 @@
     const accMatch = body.match(/TK\s*(\d{4,})/i);
     const accountSuffix = accMatch ? accMatch[1].slice(-4) : null;
     const balance = extractBalance(body);
-    const noteMatch = body.match(/(?:ND|Noi dung|Mo ta)[:\s]+([^\n.]+)/i);
-    const note = noteMatch ? noteMatch[1].trim() : null;
+    const note = extractNote(body);
     return { amount, type, accountSuffix, balance, note, bank: 'tcb' };
   }
 
@@ -175,8 +199,9 @@
       return null;
     }
 
-    const amtMatch = body.match(/(?:GD|TK|PS)[:\s]+([+-]?[\d,.]+)\s*(?:VND|đ)/i)
-                  || body.match(/([+-][\d,.]+)\s*(?:VND|đ)/i);
+    const amtMatch = body.match(new RegExp('(?:GD|PS)[:\\s]+([+-]?[\\d][\\d,.]*)\\s*' + CUR, 'i'))
+                  || body.match(new RegExp('([+-][\\d][\\d,.]*)\\s*' + CUR, 'i'))
+                  || body.match(AMT_CUR);
     if (!amtMatch) return null;
     const amount = parseAmount(amtMatch[1]);
     if (!amount) return null;
@@ -184,8 +209,7 @@
     const accMatch = body.match(/TK\s*[*x]*(\d{3,5})/i);
     const accountSuffix = accMatch ? accMatch[1] : null;
     const balance = extractBalance(body);
-    const noteMatch = body.match(/(?:ND|Noi dung)[:\s]+([^\n.]+)/i);
-    const note = noteMatch ? noteMatch[1].trim() : null;
+    const note = extractNote(body);
 
     // Detect savings keyword trong note/body → mark flag
     const isSavings = /so\s+tich\s+luy|tien\s+gui|tiet\s+kiem|TK\s+TIEN\s+GUI/i.test(body);
@@ -198,7 +222,7 @@
 
   // ACB: "ACB: TK ...1234 GD -200,000 VND. SDCK 1,500,000 VND. ND: ..."
   function parseACB(body) {
-    const amtMatch = body.match(/([+-]?[\d,.]+)\s*VND/i);
+    const amtMatch = body.match(AMT_CUR);
     if (!amtMatch) return null;
     const amount = parseAmount(amtMatch[1]);
     if (!amount) return null;
@@ -206,14 +230,13 @@
     const accMatch = body.match(/TK\s*\.{0,3}(\d{3,5})/i);
     const accountSuffix = accMatch ? accMatch[1] : null;
     const balance = extractBalance(body);
-    const noteMatch = body.match(/(?:ND|Noi dung|Mo ta)[:\s]+([^\n.]+)/i);
-    const note = noteMatch ? noteMatch[1].trim() : null;
+    const note = extractNote(body);
     return { amount, type, accountSuffix, balance, note, bank: 'acb' };
   }
 
   // BIDV: "BIDV: TK 12100001234567 GD: -300,000 VND. SD: 2,000,000 VND. ND: ..."
   function parseBIDV(body) {
-    const amtMatch = body.match(/([+-]?[\d,.]+)\s*VND/i);
+    const amtMatch = body.match(AMT_CUR);
     if (!amtMatch) return null;
     const amount = parseAmount(amtMatch[1]);
     if (!amount) return null;
@@ -221,15 +244,14 @@
     const accMatch = body.match(/TK\s*(\d{4,})/i);
     const accountSuffix = accMatch ? accMatch[1].slice(-4) : null;
     const balance = extractBalance(body);
-    const noteMatch = body.match(/(?:ND|Noi dung|Mo ta)[:\s]+([^\n.]+)/i);
-    const note = noteMatch ? noteMatch[1].trim() : null;
+    const note = extractNote(body);
     return { amount, type, accountSuffix, balance, note, bank: 'bidv' };
   }
 
   // Generic fallback parser — dùng cho bank chưa có regex riêng (VPB, Agri, TPB...)
   // Best-effort: tìm số tiền VND đầu tiên + heuristic detect type
   function parseGeneric(body, bank) {
-    const amtMatch = body.match(/([+-]?[\d,.]+)\s*(?:VND|VNĐ|đ)\b/i);
+    const amtMatch = body.match(AMT_CUR);
     if (!amtMatch) return null;
     const amount = parseAmount(amtMatch[1]);
     if (!amount || amount < 1000) return null; // bỏ noise (vd: "1 đ phí")
@@ -237,8 +259,7 @@
     const accMatch = body.match(/TK\s*[*x]*(\d{3,5})/i);
     const accountSuffix = accMatch ? accMatch[1] : null;
     const balance = extractBalance(body);
-    const noteMatch = body.match(/(?:ND|Noi dung|Mo ta|Memo)[:\s]+([^\n.]+)/i);
-    const note = noteMatch ? noteMatch[1].trim() : null;
+    const note = extractNote(body);
     return { amount, type, accountSuffix, balance, note, bank };
   }
 

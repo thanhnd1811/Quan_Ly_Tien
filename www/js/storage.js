@@ -70,7 +70,11 @@
     });
   }
 
-  function ts(x) { return (x && Number(x._updatedAt)) || 0; }
+  function ts(x) {
+    const v = x && x._updatedAt;
+    if (!v) return 0;
+    return typeof v === 'number' ? v : (Number(v) || Date.parse(v) || 0);
+  }
 
   // Gộp 2 bộ dấu xoá: giữ thời điểm xoá muộn nhất, bỏ dấu quá hạn.
   function mergeTombstones(a, b) {
